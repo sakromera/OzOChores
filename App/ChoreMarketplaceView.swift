@@ -2,7 +2,7 @@ import SwiftUI
 
 enum ChoreCategory: String, CaseIterable, Identifiable, Sendable {
     case kitchen = "Kitchen"
-    case living = "Living & Salon"
+    case living = "Living & Dining"
     case bedroom = "Bedrooms"
     case bathrooms = "Bathrooms"
     case home = "Entry & Home"
@@ -151,9 +151,9 @@ enum ChoreMarketplaceCatalog {
         ),
         ChoreTemplate(
             id: "kitchen-wipe-table",
-            title: "Set & Wipe Family Dining Table",
+            title: "Set & Wipe Kitchen Table",
             category: .kitchen,
-            instructions: "Clear plates and crumbs from the kitchen dining table, wipe it spotless, and push all chairs in neatly.",
+            instructions: "Clear plates and crumbs from the kitchen table, wipe it spotless, and push all chairs in neatly.",
             effort: .small,
             dailyLimit: 3
         ),
@@ -189,18 +189,18 @@ enum ChoreMarketplaceCatalog {
             effort: .large,
             dailyLimit: 1
         ),
-        // Living & Salon
+        // Living & Dining
         ChoreTemplate(
-            id: "living-u-sofa-tidy",
-            title: "Tidy U-Shaped Sofa & Cushions",
+            id: "living-sofa-tidy",
+            title: "Tidy Living Room Sofa & Cushions",
             category: .living,
-            instructions: "Straighten all U-shaped sofa cushions, fold throw blankets, and clear toys, cups, and wrappers.",
+            instructions: "Straighten sofa cushions, fold throw blankets neatly, and clear away toys, cups, and wrappers.",
             effort: .small,
             dailyLimit: 2
         ),
         ChoreTemplate(
-            id: "living-breakfast-coffee-table",
-            title: "Clear & Wipe Breakfast Coffee Table",
+            id: "living-coffee-table",
+            title: "Clear & Wipe Coffee Table",
             category: .living,
             instructions: "Return mugs and plates to the kitchen, wipe down the coffee table, and align remotes and coasters neatly.",
             effort: .small,
@@ -208,9 +208,9 @@ enum ChoreMarketplaceCatalog {
         ),
         ChoreTemplate(
             id: "home-vacuum-living",
-            title: "Vacuum Main Living Room & Rug",
+            title: "Vacuum Living Room & Rug",
             category: .living,
-            instructions: "Straighten cushions, move light items, and vacuum around the U-shaped sofa, rug, and coffee table.",
+            instructions: "Straighten cushions, move light items aside, and vacuum the living room floor and rug thoroughly.",
             effort: .medium,
             dailyLimit: 1
         ),
@@ -223,50 +223,42 @@ enum ChoreMarketplaceCatalog {
             dailyLimit: 1
         ),
         ChoreTemplate(
-            id: "living-upstairs-tidy",
-            title: "Tidy Upstairs Living Area",
+            id: "living-family-room-tidy",
+            title: "Tidy Family Room",
             category: .living,
-            instructions: "Put away games, books, and cups, straighten sofa cushions, and tidy the upstairs family area.",
+            instructions: "Put away games, books, and cups, straighten seating and cushions, and tidy the family room.",
             effort: .medium,
             dailyLimit: 1
         ),
         ChoreTemplate(
-            id: "living-upstairs-vacuum",
-            title: "Vacuum Upstairs Living Area",
+            id: "living-family-room-vacuum",
+            title: "Vacuum Family Room",
             category: .living,
-            instructions: "Clear items off the floor and vacuum rugs, corners, and seating area upstairs.",
+            instructions: "Clear items off the floor and vacuum carpets, rugs, and corners in the family room.",
             effort: .medium,
             dailyLimit: 1
         ),
         ChoreTemplate(
-            id: "living-salon-1-tidy",
-            title: "Dust & Tidy Formal Salon 1",
+            id: "living-formal-room-tidy",
+            title: "Dust & Tidy Formal Living Room",
             category: .living,
-            instructions: "Fluff formal cushions, dust coffee and side tables, and leave Formal Salon 1 guest-ready.",
+            instructions: "Fluff cushions, dust coffee and side tables, and straighten decor so the room is guest-ready.",
             effort: .medium,
             dailyLimit: 1
         ),
         ChoreTemplate(
-            id: "living-salon-2-tidy",
-            title: "Dust & Tidy Formal Salon 2",
+            id: "living-formal-room-vacuum",
+            title: "Vacuum Formal Living Room",
             category: .living,
-            instructions: "Straighten cushions, wipe tables and decor, and keep Formal Salon 2 spotless for guests.",
-            effort: .medium,
-            dailyLimit: 1
-        ),
-        ChoreTemplate(
-            id: "living-salons-vacuum",
-            title: "Vacuum Both Formal Salons",
-            category: .living,
-            instructions: "Vacuum carpets, rugs, and floor edges across both formal living areas thoroughly.",
+            instructions: "Vacuum carpets, rugs, and floor edges in the formal living area thoroughly.",
             effort: .large,
             dailyLimit: 1
         ),
         ChoreTemplate(
             id: "living-formal-dining",
-            title: "Dust & Polish Formal Dining Table",
+            title: "Dust & Polish Dining Table",
             category: .living,
-            instructions: "Dust the formal dining table, sideboard, and chair backs, and align every chair evenly.",
+            instructions: "Dust the dining table, sideboard, and chair backs, and align every chair evenly.",
             effort: .medium,
             dailyLimit: 1
         ),
@@ -338,31 +330,31 @@ enum ChoreMarketplaceCatalog {
             id: "bedroom-guest-refresh",
             title: "Tidy & Dust Guest Bedroom",
             category: .bedroom,
-            instructions: "Dust nightstands and headboard, smooth the guest bedspread, and keep the room fresh for visitors.",
+            instructions: "Dust nightstands and headboard, smooth the bedspread, and keep the guest room fresh for visitors.",
             effort: .medium,
             dailyLimit: 1
         ),
         ChoreTemplate(
-            id: "bedroom-master-help",
-            title: "Tidy Master Bedroom Surfaces",
+            id: "bedroom-primary-tidy",
+            title: "Tidy Primary Bedroom Surfaces",
             category: .bedroom,
-            instructions: "Straighten the master bed pillows and throw, clear cups, and dust nightstands.",
+            instructions: "Straighten pillows and throw blanket, clear cups, and dust nightstands.",
             effort: .small,
             dailyLimit: 1
         ),
         // Bathrooms
         ChoreTemplate(
             id: "bathroom-tidy-counter",
-            title: "Tidy Your Bathroom Counter & Towels",
+            title: "Tidy Bathroom Counter & Towels",
             category: .bathrooms,
-            instructions: "Put away toiletries, wipe the sink counter dry, and hang bath and hand towels neatly.",
+            instructions: "Put away toiletries, wipe the vanity counter dry, and hang bath and hand towels neatly.",
             effort: .small,
             dailyLimit: 1,
             dailyLimitScope: .perMember
         ),
         ChoreTemplate(
             id: "home-clean-bathroom-sink",
-            title: "Clean Your Bathroom Sink & Mirror",
+            title: "Clean Bathroom Sink & Mirror",
             category: .bathrooms,
             instructions: "Wipe the mirror streak-free, scrub the sink and faucet, and fold hand towels.",
             effort: .medium,
@@ -371,7 +363,7 @@ enum ChoreMarketplaceCatalog {
         ),
         ChoreTemplate(
             id: "bathroom-clean-toilet",
-            title: "Clean Your Bathroom Toilet",
+            title: "Clean Bathroom Toilet",
             category: .bathrooms,
             instructions: "Scrub inside the bowl with cleaner, wipe the seat and exterior, and restock toilet paper if low.",
             effort: .medium,
@@ -380,9 +372,9 @@ enum ChoreMarketplaceCatalog {
         ),
         ChoreTemplate(
             id: "bathroom-floor-trash",
-            title: "Sweep, Mop & Empty Your Bathroom",
+            title: "Sweep, Mop & Empty Bathroom",
             category: .bathrooms,
-            instructions: "Shake out bath mats, sweep and mop your bathroom floor, and empty the bathroom trash bin.",
+            instructions: "Shake out bath mats, sweep and mop the bathroom floor, and empty the bathroom trash bin.",
             effort: .medium,
             dailyLimit: 1,
             dailyLimitScope: .perMember
@@ -396,11 +388,11 @@ enum ChoreMarketplaceCatalog {
             dailyLimit: 1
         ),
         ChoreTemplate(
-            id: "bathroom-master-counters",
-            title: "Wipe & Tidy Master Bathroom",
+            id: "bathroom-shower-tub",
+            title: "Clean Shower or Bathtub",
             category: .bathrooms,
-            instructions: "Wipe mirrors and sinks streak-free, straighten towels, and empty the bathroom trash bin.",
-            effort: .medium,
+            instructions: "Rinse walls and tub, scrub soap residue off tiles and fixtures, and organize shampoo bottles neatly.",
+            effort: .large,
             dailyLimit: 1
         ),
         // Entry & Home

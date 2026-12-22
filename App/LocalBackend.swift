@@ -727,14 +727,14 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
 #if DEBUG
 extension LocalBackend {
     static func demoSeeded(asMember: Bool = false) -> LocalBackend {
-        let backend = LocalBackend(uid: asMember ? "kid-omar" : "admin-dad")
+        let backend = LocalBackend(uid: asMember ? "kid-alex" : "admin-dad")
         let now = Date()
         let cal = Calendar(identifier: .gregorian)
         let lastWeekDate = cal.date(byAdding: .day, value: -8, to: now) ?? now
         let twoWeeksAgo = cal.date(byAdding: .day, value: -15, to: now) ?? now
         let household = Household(
             id: "demo-household",
-            name: "Omera Family",
+            name: "Our Family",
             currency: "USD",
             digits: 2,
             timeZone: TimeZone.current.identifier,
@@ -772,38 +772,38 @@ extension LocalBackend {
             backend.members = [
                 "admin-dad": Member(id: "admin-dad", displayName: "Dad", role: "admin"),
                 "admin-mom": Member(id: "admin-mom", displayName: "Mom", role: "admin"),
-                "kid-omar": Member(id: "kid-omar", displayName: "Omar", role: "member"),
-                "kid-laila": Member(id: "kid-laila", displayName: "Laila", role: "member"),
-                "kid-zain": Member(id: "kid-zain", displayName: "Zain", role: "member"),
+                "kid-alex": Member(id: "kid-alex", displayName: "Alex", role: "member"),
+                "kid-maya": Member(id: "kid-maya", displayName: "Maya", role: "member"),
+                "kid-sam": Member(id: "kid-sam", displayName: "Sam", role: "member"),
             ]
             backend.chores = [
                 "c1": Chore(id: "c1", title: "Kitchen Dinner Cleanup", amountMinor: 800, active: true, details: "Clear table, load dishwasher, and wipe counters.", dailyLimit: 1, dailyLimitScope: .household),
                 "c2": Chore(id: "c2", title: "Make Your Bed", amountMinor: 300, active: true, details: "Straighten duvet, fluff pillows, clear clutter.", dailyLimit: 1, dailyLimitScope: .perMember),
-                "c3": Chore(id: "c3", title: "Tidy U-Shaped Sofa & Cushions", amountMinor: 500, active: true, details: "Straighten cushions, fold throws, wipe coffee table.", dailyLimit: 1, dailyLimitScope: .household),
-                "c4": Chore(id: "c4", title: "Clean Your Bathroom Sink & Mirror", amountMinor: 500, active: true, details: "Wipe mirror streak-free, scrub sink, fold hand towel.", dailyLimit: 1, dailyLimitScope: .perMember),
-                "c5": Chore(id: "c5", title: "Organize Entry Hallway & Shoe Rack", amountMinor: 400, active: true, details: "Pair all shoes neatly on rack and clear floor.", dailyLimit: 1, dailyLimitScope: .household),
-                "c6": Chore(id: "c6", title: "Vacuum Upstairs Living Area", amountMinor: 700, active: true, details: "Clear floor items and vacuum rugs and corners.", dailyLimit: 1, dailyLimitScope: .household),
+                "c3": Chore(id: "c3", title: "Tidy Living Room Sofa & Cushions", amountMinor: 500, active: true, details: "Straighten cushions, fold throws, wipe coffee table.", dailyLimit: 1, dailyLimitScope: .household),
+                "c4": Chore(id: "c4", title: "Clean Bathroom Sink & Mirror", amountMinor: 500, active: true, details: "Wipe mirror streak-free, scrub sink, fold hand towel.", dailyLimit: 1, dailyLimitScope: .perMember),
+                "c5": Chore(id: "c5", title: "Organize Entryway & Shoe Rack", amountMinor: 400, active: true, details: "Pair all shoes neatly on rack and clear floor.", dailyLimit: 1, dailyLimitScope: .household),
+                "c6": Chore(id: "c6", title: "Vacuum Living Room & Rug", amountMinor: 700, active: true, details: "Clear floor items and vacuum rugs and corners.", dailyLimit: 1, dailyLimitScope: .household),
             ]
             let twoHoursAgo = cal.date(byAdding: .hour, value: -2, to: now) ?? now
             let oneHourAgo = cal.date(byAdding: .hour, value: -1, to: now) ?? now
             let thirtyMinsAgo = cal.date(byAdding: .minute, value: -30, to: now) ?? now
             backend.submissions = [
-                "s1": Submission(id: "s1", uid: "kid-omar", choreId: "c1", title: "Kitchen Dinner Cleanup", amountMinor: 800, status: .pending, completedAt: thirtyMinsAgo, week: thisWeek, revision: 0, fingerprint: "demo1", beforeCapturedAt: oneHourAgo, afterCapturedAt: thirtyMinsAgo),
-                "s2": Submission(id: "s2", uid: "kid-omar", choreId: "c2", title: "Make Your Bed", amountMinor: 300, status: .approved, completedAt: twoHoursAgo, week: thisWeek, revision: 1, fingerprint: "demo2", reviewedByUid: "admin-mom"),
-                "s3": Submission(id: "s3", uid: "kid-omar", choreId: "c3", title: "Tidy U-Shaped Sofa & Cushions", amountMinor: 500, status: .approved, completedAt: twoHoursAgo, week: thisWeek, revision: 1, fingerprint: "demo3", reviewedByUid: "admin-dad"),
-                "s4": Submission(id: "s4", uid: "kid-laila", choreId: "c4", title: "Clean Your Bathroom Sink & Mirror", amountMinor: 500, status: .approved, completedAt: oneHourAgo, week: thisWeek, revision: 1, fingerprint: "demo4", reviewedByUid: "admin-dad"),
-                "s5": Submission(id: "s5", uid: "kid-zain", choreId: "c5", title: "Organize Entry Hallway & Shoe Rack", amountMinor: 400, status: .approved, completedAt: twoHoursAgo, week: thisWeek, revision: 1, fingerprint: "demo5", reviewedByUid: "admin-mom"),
-                "s6": Submission(id: "s6", uid: "kid-omar", choreId: "c1", title: "Kitchen Dinner Cleanup", amountMinor: 1800, status: .approved, completedAt: lastWeekDate, week: lastWeek, revision: 1, fingerprint: "demo6", reviewedByUid: "admin-dad"),
-                "s7": Submission(id: "s7", uid: "kid-laila", choreId: "c6", title: "Vacuum Upstairs Living Area", amountMinor: 1400, status: .approved, completedAt: lastWeekDate, week: lastWeek, revision: 1, fingerprint: "demo7", reviewedByUid: "admin-dad"),
-                "s8": Submission(id: "s8", uid: "kid-omar", choreId: "c6", title: "Vacuum Upstairs Living Area", amountMinor: 2200, status: .approved, completedAt: twoWeeksAgo, week: earlierWeek, revision: 1, fingerprint: "demo8", reviewedByUid: "admin-dad"),
+                "s1": Submission(id: "s1", uid: "kid-alex", choreId: "c1", title: "Kitchen Dinner Cleanup", amountMinor: 800, status: .pending, completedAt: thirtyMinsAgo, week: thisWeek, revision: 0, fingerprint: "demo1", beforeCapturedAt: oneHourAgo, afterCapturedAt: thirtyMinsAgo),
+                "s2": Submission(id: "s2", uid: "kid-alex", choreId: "c2", title: "Make Your Bed", amountMinor: 300, status: .approved, completedAt: twoHoursAgo, week: thisWeek, revision: 1, fingerprint: "demo2", reviewedByUid: "admin-mom"),
+                "s3": Submission(id: "s3", uid: "kid-alex", choreId: "c3", title: "Tidy Living Room Sofa & Cushions", amountMinor: 500, status: .approved, completedAt: twoHoursAgo, week: thisWeek, revision: 1, fingerprint: "demo3", reviewedByUid: "admin-dad"),
+                "s4": Submission(id: "s4", uid: "kid-maya", choreId: "c4", title: "Clean Bathroom Sink & Mirror", amountMinor: 500, status: .approved, completedAt: oneHourAgo, week: thisWeek, revision: 1, fingerprint: "demo4", reviewedByUid: "admin-dad"),
+                "s5": Submission(id: "s5", uid: "kid-sam", choreId: "c5", title: "Organize Entryway & Shoe Rack", amountMinor: 400, status: .approved, completedAt: twoHoursAgo, week: thisWeek, revision: 1, fingerprint: "demo5", reviewedByUid: "admin-mom"),
+                "s6": Submission(id: "s6", uid: "kid-alex", choreId: "c1", title: "Kitchen Dinner Cleanup", amountMinor: 1800, status: .approved, completedAt: lastWeekDate, week: lastWeek, revision: 1, fingerprint: "demo6", reviewedByUid: "admin-dad"),
+                "s7": Submission(id: "s7", uid: "kid-maya", choreId: "c6", title: "Vacuum Living Room & Rug", amountMinor: 1400, status: .approved, completedAt: lastWeekDate, week: lastWeek, revision: 1, fingerprint: "demo7", reviewedByUid: "admin-dad"),
+                "s8": Submission(id: "s8", uid: "kid-alex", choreId: "c6", title: "Vacuum Living Room & Rug", amountMinor: 2200, status: .approved, completedAt: twoWeeksAgo, week: earlierWeek, revision: 1, fingerprint: "demo8", reviewedByUid: "admin-dad"),
             ]
             backend.photos["s1"] = (beforePhoto, afterPhoto)
             backend.photos["s2"] = (beforePhoto, afterPhoto)
             backend.deductions = [
-                "d1": RewardDeduction(id: "d1", uid: "kid-zain", reason: "Screen time rule broken", amountMinor: 100, occurredAt: oneHourAgo, week: thisWeek, createdByUid: "admin-dad")
+                "d1": RewardDeduction(id: "d1", uid: "kid-sam", reason: "Screen time rule broken", amountMinor: 100, occurredAt: oneHourAgo, week: thisWeek, createdByUid: "admin-dad")
             ]
             backend.payouts = [
-                "\(earlierWeek)_kid-omar": RewardPayout(id: "\(earlierWeek)_kid-omar", uid: "kid-omar", week: earlierWeek, state: "paid", payoutId: "pay-1", lockedMinor: 2200, paidAt: lastWeekDate, paidMinor: 2200, paidByUid: "admin-dad")
+                "\(earlierWeek)_kid-alex": RewardPayout(id: "\(earlierWeek)_kid-alex", uid: "kid-alex", week: earlierWeek, state: "paid", payoutId: "pay-1", lockedMinor: 2200, paidAt: lastWeekDate, paidMinor: 2200, paidByUid: "admin-dad")
             ]
         }
         return backend
