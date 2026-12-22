@@ -1,0 +1,896 @@
+import CloudKit
+import SwiftUI
+
+enum MainTab: Hashable {
+    case home
+    case chores
+    case rewards
+}
+
+struct HomeView: View {
+    @EnvironmentObject private var store: ChoresStore
+    @EnvironmentObject private var themeManager: ThemeManager
+    let household: Household
+    let member: Member
+    @Binding var selectedTab: MainTab
+    @Binding var selectedRewardMemberID: String?
+    let onOpenSettings: () -> Void
+
+    @State private var addingChore = false
+    @State private var showingMarketplace = false
+    @State private var showingDeductionSheet = false
+    @State private var inviteOperation = OperationStatus()
+    @State private var linkInviteSession: LinkInviteSession?
+    @State private var shareSession: ShareSession?
+    @State private var pendingOpenManageSharing = false
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            let currentWeek = household.week(containing: context.date)
+            if member.isAdmin {
+                adminBody(currentWeek: currentWeek, now: context.date)
+            } else {
+                memberBody(currentWeek: currentWeek, now: context.date)
+            }
+        }
+        .navigationTitle(household.name)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Settings", systemImage: "gearshape", action: onOpenSettings)
+            }
+        }
+        .sheet(isPresented: $addingChore) {
+            NavigationStack { ChoreEditor(household: household, chore: nil) }
+        }
+        .sheet(isPresented: $showingMarketplace) {
+            ChoreMarketplaceView(household: household) {
+                selectedTab = .chores
+            }
+            .environmentObject(store)
+        }
+        .sheet(isPresented: $showingDeductionSheet) {
+            NavigationStack {
+                RecordDeductionSheet(
+                    household: household,
+                    initialMemberID: selectedRewardMemberID
+                )
+            }
+        }
+        .sheet(item: $linkInviteSession, onDismiss: {
+            if pendingOpenManageSharing {
+                pendingOpenManageSharing = false
+                inviteOperation.run {
+                    let (share, container) = try await store.fetchOrCreateShare()
+                    shareSession = ShareSession(share: share, container: container)
+                }
+            }
+        }) { invite in
+            AdminInviteSheet(
+                household: household,
+                shareURL: invite.url,
+                onManageSharing: {
+                    pendingOpenManageSharing = true
+                }
+            )
+            .environmentObject(store)
+        }
+        .sheet(item: $shareSession) { session in
+            CloudSharingSheet(
+                share: session.share,
+                container: session.container,
+                householdName: household.name,
+                onSaved: {
+                    Task { await store.refresh() }
+                },
+                onError: { error in
+                    inviteOperation.error = "Could not save iCloud invitation: \(error.localizedDescription)"
+                }
+            )
+        }
+    }
+
+    // MARK: - Admin Home
+
+    private var activeEarningMembers: [Member] {
+        store.members
+            .filter { !$0.isAdmin }
+            .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
+    }
+
+    private var rewardMembersForAdmin: [Member] {
+        var result = activeEarningMembers
+        var seen = Set(result.map(\.id))
+        let historyUIDs = Set(store.weeks.map(\.uid) + store.submissions.map(\.uid) + store.deductions.map(\.uid))
+        for historyUID in historyUIDs where !seen.contains(historyUID) && historyUID != household.adminUid && historyUID != store.uid {
+            seen.insert(historyUID)
+            let base = store.name(for: historyUID)
+            let isCoAdmin = store.members.first(where: { $0.id == historyUID })?.isAdmin == true
+            let label = isCoAdmin ? "\(base) (Co-Admin)" : "\(base) (Former)"
+            result.append(Member(id: historyUID, displayName: label, role: "member", active: false))
+        }
+        return result.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
+    }
+
+    @ViewBuilder
+    private func adminBody(currentWeek: String, now: Date) -> some View {
+        let pendingSubmissions = store.submissions.filter { $0.status == .pending }
+        let earningMembers = rewardMembersForAdmin
+        let memberSummaries = earningMembers.map { person -> (Member, RewardSummary, RewardWeek?) in
+            let personWeeks = store.weeks.filter { $0.uid == person.id }
+            let summary = RewardSummary(weeks: personWeeks, currentWeek: currentWeek)
+            let thisWeek = personWeeks.first { $0.week == currentWeek }
+            return (person, summary, thisWeek)
+        }
+        let familyThisWeek = memberSummaries.reduce(0) { $0 + $1.1.thisWeekMinor }
+        let familyReadyToPay = memberSummaries.reduce(0) { $0 + $1.1.readyToPayMinor }
+        let familyDeductedThisWeek = memberSummaries.reduce(0) { $0 + ($1.2?.deductedMinor ?? 0) }
+        let recentItems = recentFamilyActivity()
+
+        List {
+            if !pendingSubmissions.isEmpty {
+                Section {
+                    ForEach(pendingSubmissions.prefix(5)) { submission in
+                        NavigationLink {
+                            SubmissionDetails(household: household, submissionID: submission.id, reviewing: true)
+                        } label: {
+                            SubmissionRow(
+                                household: household,
+                                submission: submission,
+                                memberName: store.name(for: submission.uid)
+                            )
+                        }
+                    }
+                    if pendingSubmissions.count > 5 {
+                        NavigationLink("See all \(pendingSubmissions.count) pending reviews") {
+                            SubmissionList(household: household, reviewing: true)
+                        }
+                        .font(.subheadline.weight(.medium))
+                    }
+                } header: {
+                    HStack(spacing: 6) {
+                        Text("Needs review (\(pendingSubmissions.count))")
+                    }
+                }
+            }
+
+            Section {
+                Button {
+                    selectedTab = .rewards
+                } label: {
+                    AdminPulseCard(
+                        theme: themeManager.theme,
+                        weekLabel: household.weekRangeLabel(for: currentWeek),
+                        familyThisWeekText: household.money(familyThisWeek),
+                        readyToPayText: household.money(familyReadyToPay),
+                        hasReadyToPay: familyReadyToPay > 0,
+                        pendingCount: pendingSubmissions.count,
+                        deductedText: familyDeductedThisWeek > 0 ? household.money(familyDeductedThisWeek) : nil
+                    )
+                }
+                .buttonStyle(.plain)
+                .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                .listRowBackground(Color.clear)
+            }
+
+            if activeEarningMembers.isEmpty && store.supportsSharing && store.isOwner {
+                Section {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 10) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(Color.accentColor.opacity(0.15))
+                                    .frame(width: 38, height: 38)
+                                Image(systemName: "person.badge.plus")
+                                    .foregroundStyle(.tint)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Invite your family")
+                                    .font(.headline)
+                                Text("Tap two iPhones together or scan a QR code so members can submit chores.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Button {
+                            launchInviteSheet()
+                        } label: {
+                            Label("Tap phones to invite", systemImage: "iphone.radiowaves.left.and.right")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(inviteOperation.busy)
+                        OperationFeedback(status: inviteOperation)
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+
+            Section("Quick actions") {
+                LazyVGrid(
+                    columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                    spacing: 10
+                ) {
+                    QuickActionTile(
+                        title: "Add Chore",
+                        subtitle: "Custom reward",
+                        systemImage: "plus.circle.fill",
+                        tint: themeManager.theme.accent
+                    ) {
+                        addingChore = true
+                    }
+
+                    if !activeEarningMembers.isEmpty {
+                        QuickActionTile(
+                            title: "Record Deduction",
+                            subtitle: "Misbehavior penalty",
+                            systemImage: "minus.circle.fill",
+                            tint: .red
+                        ) {
+                            showingDeductionSheet = true
+                        }
+                    } else {
+                        QuickActionTile(
+                            title: "Settings",
+                            subtitle: "Theme & alerts",
+                            systemImage: "gearshape.fill",
+                            tint: .gray
+                        ) {
+                            onOpenSettings()
+                        }
+                    }
+
+                    QuickActionTile(
+                        title: "Marketplace",
+                        subtitle: "\(ChoreMarketplaceCatalog.all.count) chore ideas",
+                        systemImage: "storefront.fill",
+                        tint: themeManager.theme.rewardGold
+                    ) {
+                        showingMarketplace = true
+                    }
+
+                    if store.supportsSharing && store.isOwner {
+                        QuickActionTile(
+                            title: "Invite Member",
+                            subtitle: "Tap phones or QR",
+                            systemImage: "iphone.radiowaves.left.and.right",
+                            tint: themeManager.theme.secondaryAccent,
+                            disabled: inviteOperation.busy
+                        ) {
+                            launchInviteSheet()
+                        }
+                    } else {
+                        QuickActionTile(
+                            title: "Chores Catalog",
+                            subtitle: "\(store.chores.count) active",
+                            systemImage: "checklist",
+                            tint: themeManager.theme.positive
+                        ) {
+                            selectedTab = .chores
+                        }
+                    }
+                }
+                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                .listRowBackground(Color.clear)
+
+                if inviteOperation.error != nil {
+                    OperationFeedback(status: inviteOperation)
+                }
+            }
+
+            if !memberSummaries.isEmpty {
+                Section("Family this week") {
+                    ForEach(memberSummaries, id: \.0.id) { person, summary, thisWeek in
+                        Button {
+                            selectedRewardMemberID = person.id
+                            selectedTab = .rewards
+                        } label: {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(person.displayName)
+                                        .font(.body.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text(adminMemberSubtitle(uid: person.id, currentWeek: currentWeek, thisWeek: thisWeek))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                VStack(alignment: .trailing, spacing: 2) {
+                                    Text(household.money(summary.thisWeekMinor))
+                                        .font(.subheadline.weight(.semibold))
+                                        .monospacedDigit()
+                                        .foregroundStyle(.primary)
+                                    if summary.readyToPayMinor > 0 {
+                                        Text("Ready: \(household.money(summary.readyToPayMinor))")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(Color.accentColor)
+                                            .monospacedDigit()
+                                    } else {
+                                        Text("This week")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            let totalChoresCount = store.chores.count + store.archivedChores.count
+            Section("Added chores (\(store.chores.count))") {
+                if store.chores.isEmpty && store.archivedChores.isEmpty {
+                    Text("No chores added yet. Use Add Chore or Marketplace above to build your family list.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(store.chores.prefix(4)) { chore in
+                        NavigationLink {
+                            ChoreDetails(household: household, chore: chore)
+                        } label: {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(chore.title)
+                                        .font(.body.weight(.medium))
+                                    if let limit = chore.dailyLimit {
+                                        Text("Max \(limit)/day · \(chore.dailyLimitScope.title)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    } else if let details = chore.details, !details.isEmpty {
+                                        Text(details)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer(minLength: 8)
+                                Text(household.money(chore.amountMinor))
+                                    .font(.subheadline.weight(.semibold))
+                                    .monospacedDigit()
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .foregroundStyle(.tint)
+                            }
+                        }
+                    }
+                    Button {
+                        selectedTab = .chores
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checklist")
+                                .foregroundStyle(.tint)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Manage all added chores (\(totalChoresCount))")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                if !store.archivedChores.isEmpty {
+                                    Text("\(store.chores.count) active · \(store.archivedChores.count) archived")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Section("Recent activity") {
+                if recentItems.isEmpty {
+                    Text("Completed chores and deductions will appear here.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(recentItems.prefix(5)) { item in
+                        switch item {
+                        case .submission(let submission):
+                            NavigationLink {
+                                SubmissionDetails(household: household, submissionID: submission.id, reviewing: true)
+                            } label: {
+                                SubmissionRow(
+                                    household: household,
+                                    submission: submission,
+                                    memberName: store.name(for: submission.uid)
+                                )
+                            }
+                        case .deduction(let deduction):
+                            DeductionActivityRow(
+                                household: household,
+                                deduction: deduction,
+                                memberName: store.name(for: deduction.uid)
+                            )
+                        }
+                    }
+                }
+                NavigationLink {
+                    AdminCompletedChoresView(household: household)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "list.bullet.rectangle.portrait")
+                            .foregroundStyle(.tint)
+                        Text("View all family activity")
+                            .font(.subheadline.weight(.medium))
+                    }
+                }
+            }
+        }
+        .themedListBackground(themeManager.theme)
+        .refreshable { await store.refresh() }
+    }
+
+    private func adminMemberSubtitle(uid: String, currentWeek: String, thisWeek: RewardWeek?) -> String {
+        let approved = store.submissions.filter { $0.uid == uid && $0.week == currentWeek && $0.status == .approved }.count
+        let pending = thisWeek?.pendingCount ?? 0
+        let deducted = thisWeek?.deductedMinor ?? 0
+        var parts: [String] = []
+        parts.append("\(approved) approved")
+        if pending > 0 { parts.append("\(pending) pending") }
+        if deducted > 0 { parts.append("-\(household.money(deducted))") }
+        return parts.joined(separator: " · ")
+    }
+
+    private func recentFamilyActivity() -> [HomeActivityItem] {
+        let subs = store.submissions.map(HomeActivityItem.submission)
+        let deds = store.deductions.map(HomeActivityItem.deduction)
+        return (subs + deds).sorted { $0.date > $1.date }
+    }
+
+    private func launchInviteSheet() {
+        inviteOperation.run {
+            let (url, _, _) = try await store.fetchOrCreateLinkShare()
+            linkInviteSession = LinkInviteSession(url: url)
+        }
+    }
+
+    // MARK: - Member Home
+
+    @ViewBuilder
+    private func memberBody(currentWeek: String, now: Date) -> some View {
+        let myWeeks = store.weeks.filter { $0.uid == store.uid }
+        let thisWeek = myWeeks.first { $0.week == currentWeek }
+        let earned = thisWeek?.approvedMinor ?? 0
+        let pending = thisWeek?.pendingMinor ?? 0
+        let deducted = thisWeek?.deductedMinor ?? 0
+        let doneCount = store.submissions.filter {
+            $0.uid == store.uid && $0.week == currentWeek && $0.status == .approved
+        }.count
+        let pendingCount = thisWeek?.pendingCount ?? 0
+
+        let draftChores = store.chores.filter {
+            store.draftChoreIDs.contains($0.id)
+                && !store.isDailyLimitReached(for: $0, on: now, household: household)
+        }
+        let lockedWeeks = Set(myWeeks.filter { $0.payoutId != nil }.map(\.week))
+        let actionableRejected = store.submissions.filter {
+            $0.uid == store.uid && $0.status == .rejected && !lockedWeeks.contains($0.week)
+        }
+        let availableChoresCount = store.chores.filter { !store.isDailyLimitReached(for: $0, on: now, household: household) }.count
+        let quickStartChores = suggestedQuickStartChores(now: now)
+        let myActivity = memberActivityItems()
+
+        List {
+            Section {
+                Button {
+                    selectedTab = .rewards
+                } label: {
+                    VStack(spacing: 0) {
+                        RewardHeroCard(
+                            theme: themeManager.theme,
+                            memberName: nil,
+                            weekLabel: household.weekRangeLabel(for: currentWeek),
+                            earnedText: household.money(earned),
+                            pendingText: household.money(pending),
+                            deductedText: deducted > 0 ? household.money(deducted) : nil,
+                            approvedCount: doneCount,
+                            pendingCount: pendingCount
+                        )
+                    }
+                }
+                .buttonStyle(.plain)
+                .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                .listRowBackground(Color.clear)
+            }
+
+            if !draftChores.isEmpty || !actionableRejected.isEmpty {
+                Section("Needs attention") {
+                    ForEach(draftChores) { chore in
+                        NavigationLink {
+                            SubmissionForm(household: household, chore: chore)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "camera.badge.clock.fill")
+                                    .foregroundStyle(.orange)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Finish \(chore.title)")
+                                        .font(.body.weight(.medium))
+                                    Text("Before photo saved — add After photo to submit")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text("Draft")
+                                    .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.orange.opacity(0.15), in: Capsule())
+                                    .foregroundStyle(.orange)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+
+                    ForEach(actionableRejected.prefix(3)) { submission in
+                        NavigationLink {
+                            SubmissionDetails(household: household, submissionID: submission.id, reviewing: false)
+                        } label: {
+                            SubmissionRow(
+                                household: household,
+                                submission: submission,
+                                memberName: nil
+                            )
+                        }
+                    }
+                }
+            }
+
+            Section("Quick start") {
+                if store.chores.isEmpty {
+                    Text("Your family admin hasn’t added any chores yet.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } else {
+                    if quickStartChores.isEmpty {
+                        Text("All available chores have reached today’s limit.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(quickStartChores) { chore in
+                            NavigationLink {
+                                SubmissionForm(household: household, chore: chore)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(chore.title)
+                                            .font(.body.weight(.medium))
+                                        if let details = chore.details, !details.isEmpty {
+                                            Text(details)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer(minLength: 8)
+                                    Text(household.money(chore.amountMinor))
+                                        .font(.subheadline.weight(.semibold))
+                                        .monospacedDigit()
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .foregroundStyle(.tint)
+                                }
+                            }
+                        }
+                    }
+                    Button {
+                        selectedTab = .chores
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checklist")
+                                .foregroundStyle(.tint)
+                            Text("Browse all chores (\(availableChoresCount) available)")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Section("My activity") {
+                if myActivity.isEmpty {
+                    Text("Chores you submit and any weekly deductions will show up here.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(myActivity.prefix(6)) { item in
+                        switch item {
+                        case .submission(let submission):
+                            NavigationLink {
+                                SubmissionDetails(household: household, submissionID: submission.id, reviewing: false)
+                            } label: {
+                                SubmissionRow(
+                                    household: household,
+                                    submission: submission,
+                                    memberName: nil
+                                )
+                            }
+                        case .deduction(let deduction):
+                            DeductionActivityRow(
+                                household: household,
+                                deduction: deduction,
+                                memberName: member.displayName
+                            )
+                        }
+                    }
+                    if myActivity.count > 6 {
+                        NavigationLink("View all activity (\(myActivity.count))") {
+                            MemberActivityHistoryView(household: household, member: member)
+                        }
+                        .font(.subheadline.weight(.medium))
+                    }
+                }
+            }
+        }
+        .themedListBackground(themeManager.theme)
+        .refreshable { await store.refresh() }
+    }
+
+    private func suggestedQuickStartChores(now: Date) -> [Chore] {
+        let eligible = store.chores.filter { !store.isDailyLimitReached(for: $0, on: now, household: household) }
+        return Array(eligible.prefix(3))
+    }
+
+    private func memberActivityItems() -> [HomeActivityItem] {
+        let subs = store.submissions
+            .filter { $0.uid == store.uid }
+            .map(HomeActivityItem.submission)
+        let deds = store.deductions
+            .filter { $0.uid == store.uid }
+            .map(HomeActivityItem.deduction)
+        return (subs + deds).sorted { $0.date > $1.date }
+    }
+}
+
+private enum HomeActivityItem: Identifiable {
+    case submission(Submission)
+    case deduction(RewardDeduction)
+
+    var id: String {
+        switch self {
+        case .submission(let s): "sub-\(s.id)"
+        case .deduction(let d): "ded-\(d.id)"
+        }
+    }
+
+    var date: Date {
+        switch self {
+        case .submission(let s): s.completedAt
+        case .deduction(let d): d.occurredAt
+        }
+    }
+
+    var week: String {
+        switch self {
+        case .submission(let s): s.week
+        case .deduction(let d): d.week
+        }
+    }
+}
+
+private struct AdminPulseCard: View {
+    let theme: AppTheme
+    let weekLabel: String
+    let familyThisWeekText: String
+    let readyToPayText: String
+    let hasReadyToPay: Bool
+    let pendingCount: Int
+    let deductedText: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Family this week · \(weekLabel)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.88))
+                    Text(familyThisWeekText)
+                        .font(.system(.title, design: .rounded, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.white.opacity(0.85))
+            }
+
+            HStack(spacing: 8) {
+                pulsePill(
+                    icon: "banknote.fill",
+                    text: "Ready: \(readyToPayText)",
+                    emphasized: hasReadyToPay
+                )
+                if pendingCount > 0 {
+                    pulsePill(
+                        icon: "clock.badge.exclamationmark",
+                        text: "\(pendingCount) pending",
+                        emphasized: true
+                    )
+                }
+                if let deductedText {
+                    pulsePill(
+                        icon: "minus.circle.fill",
+                        text: "-\(deductedText)",
+                        emphasized: false
+                    )
+                }
+            }
+        }
+        .padding(18)
+        .background(theme.heroGradient, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .shadow(color: theme.heroStart.opacity(0.24), radius: 12, y: 6)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Opens Rewards")
+    }
+
+    private func pulsePill(icon: String, text: String, emphasized: Bool) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.caption2.weight(.semibold))
+            Text(text)
+                .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(
+            Color.white.opacity(emphasized ? 0.28 : 0.18),
+            in: Capsule()
+        )
+    }
+}
+
+private struct QuickActionTile: View {
+    let title: String
+    let subtitle: String
+    let systemImage: String
+    let tint: Color
+    var disabled: Bool = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(tint.opacity(0.16))
+                        .frame(width: 36, height: 36)
+                    Image(systemName: systemImage)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(tint)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+            .background(
+                Color(uiColor: .secondarySystemGroupedBackground),
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .opacity(disabled ? 0.55 : 1)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .accessibilityLabel(title)
+        .accessibilityHint(subtitle)
+    }
+}
+
+private struct MemberActivityHistoryView: View {
+    private enum Filter: String, CaseIterable, Identifiable {
+        case all = "All"
+        case pending = "Pending"
+        case approved = "Approved"
+        case rejected = "Rejected"
+        case deductions = "Deductions"
+        var id: String { rawValue }
+    }
+
+    @EnvironmentObject private var store: ChoresStore
+    @EnvironmentObject private var themeManager: ThemeManager
+    let household: Household
+    let member: Member
+    @State private var filter: Filter = .all
+
+    var body: some View {
+        let submissions: [Submission] = {
+            guard filter != .deductions else { return [] }
+            return store.submissions.filter { submission in
+                guard submission.uid == store.uid else { return false }
+                switch filter {
+                case .all: return true
+                case .pending: return submission.status == .pending
+                case .approved: return submission.status == .approved
+                case .rejected: return submission.status == .rejected
+                case .deductions: return false
+                }
+            }
+        }()
+        let deductions: [RewardDeduction] = {
+            guard filter == .all || filter == .deductions else { return [] }
+            return store.deductions.filter { $0.uid == store.uid }
+        }()
+        let items = (submissions.map(HomeActivityItem.submission) + deductions.map(HomeActivityItem.deduction))
+            .sorted { $0.date > $1.date }
+        let grouped = Dictionary(grouping: items, by: \.week)
+        let sortedWeeks = grouped.keys.sorted(by: >)
+
+        List {
+            Section {
+                Picker("Filter", selection: $filter) {
+                    ForEach(Filter.allCases) { option in
+                        Text(option.rawValue).tag(option)
+                    }
+                }
+                .pickerStyle(.menu)
+            }
+
+            if items.isEmpty {
+                Section {
+                    ContentUnavailableView(
+                        "No matching activity",
+                        systemImage: "line.3.horizontal.decrease.circle",
+                        description: Text("Try choosing a different filter.")
+                    )
+                    .listRowBackground(Color.clear)
+                }
+            } else {
+                ForEach(sortedWeeks, id: \.self) { week in
+                    Section(household.weekRangeLabel(for: week)) {
+                        ForEach(grouped[week] ?? []) { item in
+                            switch item {
+                            case .submission(let submission):
+                                NavigationLink {
+                                    SubmissionDetails(household: household, submissionID: submission.id, reviewing: false)
+                                } label: {
+                                    SubmissionRow(
+                                        household: household,
+                                        submission: submission,
+                                        memberName: nil
+                                    )
+                                }
+                            case .deduction(let deduction):
+                                DeductionActivityRow(
+                                    household: household,
+                                    deduction: deduction,
+                                    memberName: member.displayName
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .themedListBackground(themeManager.theme)
+        .navigationTitle("My Activity")
+        .navigationBarTitleDisplayMode(.inline)
+        .refreshable { await store.refresh() }
+    }
+}

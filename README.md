@@ -1,0 +1,47 @@
+# OzOChores
+
+OzOChores is a native iPhone app for tracking family chores and weekly rewards using **Apple iCloud (CloudKit)**. No external servers or third-party accounts are required.
+
+The family admin sets a price for each chore and invites family members using Apple iCloud sharing. Members record a completion date and before/after photos. Approved submissions count toward the member’s weekly earnings. The app tracks whether a closed week has been paid; it never moves money.
+
+## Using OzOChores on family iPhones
+
+1. Make sure each iPhone is signed in to **iCloud** (Settings → Apple Account → iCloud) and has **OzOChores** installed.
+2. On the family admin’s iPhone, open **OzOChores** and create the household (name, currency, and time zone).
+3. Add chores and their rewards in the **Chores** tab.
+4. Go to **Family → Tap phones to invite** to add family members using any of three methods:
+   - **In-app proximity tap:** On the member’s iPhone, open OzOChores and tap **Join → Tap phones together to join**, then hold the tops of both iPhones together (or tap **Send now** once connected).
+   - **AirDrop tap (“Bring Devices Together”) / Messages:** Tap **AirDrop tap or send link** and bring the tops of both iPhones together (even if OzOChores isn’t open on the other iPhone) or send via Messages.
+   - **QR code:** Point the other iPhone’s Camera app at the QR code on screen.
+5. Use **Manage iCloud sharing** anytime to view who joined, send private per-person invitations, or remove a member’s access. Note that serverless iCloud zone sharing gives accepted iCloud participants access to the shared household zone, while admin/member roles and per-member views are enforced inside the app.
+
+## Two-iPhone release acceptance checklist
+
+Before distributing to the whole family, verify on two physical iPhones signed in to separate Apple Accounts:
+- Admin creates household, adds chores (with instructions, optional assignee, and daily limit), and invites the member via **Tap phones to invite** (in-app proximity tap, AirDrop, or QR) or **Manage iCloud sharing** (private contact invite).
+- Member joins, captures a Before photo, closes and reopens the app to confirm draft persistence, adds an After photo, and submits.
+- Admin inspects Before/After photos full screen with pinch-to-zoom, tests Reject with a note, approves a resubmission, and verifies the **Completed** and **Rewards** tabs.
+- Verify offline cold launch displays cached household data and reconnects silently when Wi-Fi returns.
+- Verify member **Leave household** and admin **Clear saved proof photos** on a paid week.
+
+## Local development & testing
+
+Requirements: Xcode with an iOS simulator and XcodeGen.
+
+```sh
+xcodegen generate
+open OzOChores.xcodeproj
+```
+
+- Run the **OzOChores** scheme on a physical iPhone (signed with team `9Q6Y4549ZF` and CloudKit container `iCloud.com.sakromera.ozochores`).
+- Run the **OzOChores** test action to execute unit tests (`HouseholdTests`).
+- Run the **OzOChoresLocal** scheme on the iOS Simulator (launches with `--local` in-memory storage, no iCloud login required) or run its test action to execute `FamilyFlowTests`.
+
+## Reward and privacy rules
+
+- **Strict admin vs. member roles:** The family admin creates and manages the chore catalog (including the Chore Marketplace), reviews submissions in **Review**, and tracks member rewards, deductions, payouts, and all family activity in **Rewards**. Admins cannot submit chores or earn rewards. Only invited family members can select chores from the catalog and submit completions.
+- **Required before and after photos:** Members must attach two different photos (Before and After) before they can submit a completed chore. Photos are resized and re-encoded on the phone before upload and stored privately in the household’s iCloud zone. There are no public photo links.
+- Weeks begin Sunday in the household’s chosen time zone. Pending rewards are shown separately from earned rewards. Changes to the catalog do not change past submission prices.
+- The **Rewards** tab shows each member’s current week earned and pending amounts with a progress bar, plus accumulated totals: owed but not yet paid, paid to date, and total earned. Admins switch between invited family members.
+- Members can correct a pending completion date or send a new submission for a rejected chore. Completions cannot predate household creation or be in the future. An admin can reverse approval before payout.
+- After resolving all pending submissions for a member’s prior week, the admin chooses **Prepare payment** to lock that exact balance. The admin pays outside the app, then chooses **Mark as paid**. If no money was sent, the admin can cancel preparation to reopen the week. A paid week cannot be reopened or changed.

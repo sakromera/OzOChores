@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OzOChores — Family Chores &amp; Weekly Rewards</title>
+  <style>
+    :root {
+      --bg: #f2f8fa;
+      --card: #ffffff;
+      --text: #11222b;
+      --muted: #526773;
+      --accent: #0a8499;
+      --accent2: #175bc7;
+      --border: #d9e7ec;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0c141a;
+        --card: #13202a;
+        --text: #f0f6f8;
+        --muted: #9eb3bf;
+        --accent: #22b2c7;
+        --accent2: #4b87e8;
+        --border: #203442;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .wrap { max-width: 780px; margin: 0 auto; padding: 40px 20px 64px; }
+    .hero {
+      background: linear-gradient(135deg, var(--accent), var(--accent2));
+      color: #fff;
+      border-radius: 24px;
+      padding: 36px 28px;
+      box-shadow: 0 14px 36px rgba(10, 132, 153, 0.22);
+    }
+    .hero h1 { margin: 0 0 8px; font-size: 2rem; letter-spacing: -0.02em; }
+    .hero p { margin: 0; font-size: 1.05rem; opacity: 0.94; max-width: 580px; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 16px;
+      margin-top: 24px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 20px;
+    }
+    .card h2 { margin: 0 0 6px; font-size: 1.05rem; }
+    .card p { margin: 0; color: var(--muted); font-size: 0.95rem; }
+    .links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-top: 28px;
+    }
+    .btn {
+      display: inline-block;
+      padding: 12px 18px;
+      border-radius: 12px;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 0.95rem;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--accent);
+    }
+    footer {
+      margin-top: 40px;
+      color: var(--muted);
+      font-size: 0.85rem;
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <section class="hero">
+      <h1>OzOChores</h1>
+      <p>Track family chores with Before &amp; After photo proof, weekly rewards, and private iCloud syncing across everyone’s iPhone &amp; iPad.</p>
+    </section>
+
+    <section class="grid">
+      <div class="card">
+        <h2>Curated Chore Board</h2>
+        <p>Admins create custom chores or pick from 57 ready-to-use home chores with daily limits for the whole family or each member.</p>
+      </div>
+      <div class="card">
+        <h2>Before &amp; After Proof</h2>
+        <p>Members capture Before and After photos with automatic photo timestamps so every completed chore is verified at a glance.</p>
+      </div>
+      <div class="card">
+        <h2>Weekly Rewards &amp; Payouts</h2>
+        <p>Track weekly earnings, record optional deductions, and mark closed weeks paid—all synced privately via Apple iCloud.</p>
+      </div>
+    </section>
+
+    <nav class="links" aria-label="Resources">
+      <a class="btn" href="./privacy.html">Privacy Policy</a>
+      <a class="btn" href="./support.html">Support &amp; FAQ</a>
+    </nav>
+
+    <footer>
+      &copy; 2026 OzOChores. Built natively for iOS &amp; iPadOS with Apple iCloud.
+    </footer>
+  </main>
+</body>
+</html>
