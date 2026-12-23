@@ -1,24 +1,191 @@
 import Foundation
 import UserNotifications
 
+enum AppNotificationRoute: Hashable, Codable, Sendable {
+    case submission(id: String)
+    case rewardWeek(memberUID: String, weekKey: String)
+    case chore(id: String)
+    case settings
+    case home
+    case rewards
+    case chores
+
+    private enum Keys {
+        static let routeType = "ozo.routeType"
+        static let householdKey = "ozo.householdKey"
+        static let recipientUid = "ozo.recipientUid"
+        static let submissionId = "ozo.submissionId"
+        static let memberUid = "ozo.memberUid"
+        static let weekKey = "ozo.weekKey"
+        static let choreId = "ozo.choreId"
+    }
+
+    func userInfo(householdKey: String?, recipientUid: String? = nil) -> [String: String] {
+        var info: [String: String] = [:]
+        if let householdKey, !householdKey.isEmpty {
+            info[Keys.householdKey] = householdKey
+        }
+        if let recipientUid, !recipientUid.isEmpty {
+            info[Keys.recipientUid] = recipientUid
+        }
+        switch self {
+        case .submission(let id):
+            info[Keys.routeType] = "submission"
+            info[Keys.submissionId] = id
+        case .rewardWeek(let memberUID, let weekKey):
+            info[Keys.routeType] = "rewardWeek"
+            info[Keys.memberUid] = memberUID
+            info[Keys.weekKey] = weekKey
+        case .chore(let id):
+            info[Keys.routeType] = "chore"
+            info[Keys.choreId] = id
+        case .settings:
+            info[Keys.routeType] = "settings"
+        case .home:
+            info[Keys.routeType] = "home"
+        case .rewards:
+            info[Keys.routeType] = "rewards"
+        case .chores:
+            info[Keys.routeType] = "chores"
+        }
+        return info
+    }
+
+    static func parse(
+        userInfo: [AnyHashable: Any],
+        identifier: String
+    ) -> (route: AppNotificationRoute, householdKey: String?, recipientUid: String?)? {
+        let householdKey = userInfo[Keys.householdKey] as? String
+        let recipientUid = userInfo[Keys.recipientUid] as? String
+        if let type = userInfo[Keys.routeType] as? String {
+            switch type {
+            case "submission":
+                if let id = userInfo[Keys.submissionId] as? String, !id.isEmpty {
+                    return (.submission(id: id), householdKey, recipientUid)
+                }
+            case "rewardWeek":
+                if let uid = userInfo[Keys.memberUid] as? String, !uid.isEmpty,
+                   let week = userInfo[Keys.weekKey] as? String, !week.isEmpty {
+                    return (.rewardWeek(memberUID: uid, weekKey: week), householdKey, recipientUid)
+                }
+            case "chore":
+                if let id = userInfo[Keys.choreId] as? String, !id.isEmpty {
+                    return (.chore(id: id), householdKey, recipientUid)
+                }
+            case "settings":
+                return (.settings, householdKey, recipientUid)
+            case "home":
+                return (.home, householdKey, recipientUid)
+            case "rewards":
+                return (.rewards, householdKey, recipientUid)
+            case "chores":
+                return (.chores, householdKey, recipientUid)
+            default:
+                break
+            }
+        }
+        // Legacy notifications lack household verification; route to safe top-level tab rather than deep-linking into an unverified record.
+        if let legacyTab = parseLegacySafeTab(identifier) {
+            return (legacyTab, nil, nil)
+        }
+        return nil
+    }
+
+    private static func parseLegacySafeTab(_ id: String) -> AppNotificationRoute? {
+        if id.hasPrefix("admin-sub-") || id.hasPrefix("member-sub-") || id.hasPrefix("overflow-") {
+            return .home
+        }
+        if id.hasPrefix("admin-paid-") || id.hasPrefix("member-paid-")
+            || id.hasPrefix("admin-deduction-") || id.hasPrefix("member-deduction-")
+            || id.hasPrefix("admin-adhoc-") || id.hasPrefix("member-adhoc-") {
+            return .rewards
+        }
+        if id.hasPrefix("member-chore-") {
+            return .chores
+        }
+        if id.hasPrefix("admin-member-join-") {
+            return .settings
+        }
+        return nil
+    }
+}
+
+struct PendingNotificationNavigation: Equatable, Sendable {
+    let token: UUID
+    let householdKey: String?
+    let recipientUid: String?
+    let route: AppNotificationRoute
+}
+
+@MainActor
+final class NotificationRouteInbox: ObservableObject {
+    static let shared = NotificationRouteInbox()
+    @Published private(set) var pending: PendingNotificationNavigation?
+
+    func receive(route: AppNotificationRoute, householdKey: String? = nil, recipientUid: String? = nil) {
+        pending = PendingNotificationNavigation(
+            token: UUID(),
+            householdKey: householdKey,
+            recipientUid: recipientUid,
+            route: route
+        )
+    }
+
+    func consume() -> PendingNotificationNavigation? {
+        defer { pending = nil }
+        return pending
+    }
+}
+
 struct HouseholdChangeEvent: Equatable, Sendable {
     let id: String
     let title: String
     let body: String
+    let route: AppNotificationRoute
+    let householdKey: String?
+    let recipientUid: String?
+
+    init(
+        id: String,
+        title: String,
+        body: String,
+        route: AppNotificationRoute = .home,
+        householdKey: String? = nil,
+        recipientUid: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.body = body
+        self.route = route
+        self.householdKey = householdKey
+        self.recipientUid = recipientUid
+    }
 }
 
 /// Pure diff engine that computes human-friendly notifications when household data changes from another device.
 enum HouseholdChangeDetector {
     static func detect(previous: HouseholdSnapshot, current: HouseholdSnapshot) -> [HouseholdChangeEvent] {
-        guard previous.uid == current.uid, previous.household.id == current.household.id else {
+        guard previous.uid == current.uid, previous.household.instanceKey == current.household.instanceKey else {
             return []
         }
 
         let household = current.household
+        let householdKey = household.instanceKey
         let me = current.uid
         let nameByID = Dictionary(uniqueKeysWithValues: current.members.map { ($0.id, $0.displayName) })
         let memberName: (String) -> String = { uid in nameByID[uid] ?? "A family member" }
         var events: [HouseholdChangeEvent] = []
+
+        func appendEvent(id: String, title: String, body: String, route: AppNotificationRoute) {
+            events.append(HouseholdChangeEvent(
+                id: id,
+                title: title,
+                body: body,
+                route: route,
+                householdKey: householdKey,
+                recipientUid: me
+            ))
+        }
 
         let prevSubs = Dictionary(uniqueKeysWithValues: previous.submissions.map { ($0.id, $0) })
         let prevMembers = Dictionary(uniqueKeysWithValues: previous.members.map { ($0.id, $0) })
@@ -26,6 +193,7 @@ enum HouseholdChangeDetector {
         let prevPayouts = Dictionary(uniqueKeysWithValues: previous.payouts.map { ($0.id, $0) })
         let prevDeductions = Dictionary(uniqueKeysWithValues: previous.deductions.map { ($0.id, $0) })
         let currentDeductions = Dictionary(uniqueKeysWithValues: current.deductions.map { ($0.id, $0) })
+        let prevAdHoc = Dictionary(uniqueKeysWithValues: previous.adHocRewards.map { ($0.id, $0) })
 
         if current.member.isAdmin {
             // Admin notifications: new/updated member submissions, new members joining,
@@ -35,40 +203,56 @@ enum HouseholdChangeDetector {
                 if sub.status == .pending {
                     if let old {
                         if old.status == .pending && sub.revision > old.revision {
-                            events.append(HouseholdChangeEvent(
+                            appendEvent(
                                 id: "admin-sub-edit-\(sub.id)-\(sub.revision)",
                                 title: "\(memberName(sub.uid)) updated \(sub.title)",
-                                body: "Completion time was updated and is awaiting review."
-                            ))
+                                body: "Completion time was updated and is awaiting review.",
+                                route: .submission(id: sub.id)
+                            )
                         }
                     } else {
-                        events.append(HouseholdChangeEvent(
+                        appendEvent(
                             id: "admin-sub-new-\(sub.id)",
                             title: "\(memberName(sub.uid)) submitted \(sub.title)",
-                            body: "Reward: \(household.money(sub.amountMinor)). Tap to review Before & After photos."
-                        ))
+                            body: "Reward: \(household.money(sub.amountMinor)). Tap to review Before & After photos.",
+                            route: .submission(id: sub.id)
+                        )
                     }
                 } else if sub.status == .approved && old?.status != .approved && sub.reviewedByUid != me {
                     let actor = sub.reviewedByUid.flatMap { nameByID[$0] }
                     let title = actor.map { "\($0) approved \(memberName(sub.uid))’s \(sub.title)" }
                         ?? "\(memberName(sub.uid))’s \(sub.title) was approved"
-                    events.append(HouseholdChangeEvent(
+                    let detail = sub.displayComment.map { "Reward: \(household.money(sub.amountMinor)) · Note: \($0)" }
+                        ?? "Reward: \(household.money(sub.amountMinor))."
+                    appendEvent(
                         id: "admin-sub-approved-\(sub.id)-\(sub.revision)",
                         title: title,
-                        body: "Reward: \(household.money(sub.amountMinor))."
-                    ))
+                        body: detail,
+                        route: .submission(id: sub.id)
+                    )
+                } else if sub.status == .approved && old?.status == .approved && old?.amountMinor != sub.amountMinor && sub.reviewedByUid != me {
+                    let actor = sub.reviewedByUid.flatMap { nameByID[$0] }
+                    let oldAmt = household.money(old?.amountMinor ?? sub.usualAmountMinor)
+                    let newAmt = household.money(sub.amountMinor)
+                    let title = actor.map { "\($0) updated reward for \(memberName(sub.uid))’s \(sub.title)" }
+                        ?? "Reward updated for \(memberName(sub.uid))’s \(sub.title)"
+                    appendEvent(
+                        id: "admin-sub-amount-\(sub.id)-\(sub.revision)",
+                        title: title,
+                        body: "\(oldAmt) → \(newAmt).",
+                        route: .submission(id: sub.id)
+                    )
                 } else if sub.status == .rejected && old?.status != .rejected && sub.reviewedByUid != me {
                     let actor = sub.reviewedByUid.flatMap { nameByID[$0] }
                     let title = actor.map { "\($0) rejected \(memberName(sub.uid))’s \(sub.title)" }
                         ?? "\(memberName(sub.uid))’s \(sub.title) was rejected"
-                    let detail = (sub.rejectionReason?.isEmpty == false)
-                        ? "Note: \(sub.rejectionReason!)"
-                        : "Marked for another look."
-                    events.append(HouseholdChangeEvent(
+                    let detail = sub.displayComment.map { "Note: \($0)" } ?? "Marked for another look."
+                    appendEvent(
                         id: "admin-sub-rejected-\(sub.id)-\(sub.revision)",
                         title: title,
-                        body: detail
-                    ))
+                        body: detail,
+                        route: .submission(id: sub.id)
+                    )
                 }
             }
 
@@ -76,19 +260,67 @@ enum HouseholdChangeDetector {
                 let actor = !deduction.createdByUid.isEmpty ? nameByID[deduction.createdByUid] : nil
                 let title = actor.map { "\($0) recorded a deduction for \(memberName(deduction.uid))" }
                     ?? "Deduction recorded for \(memberName(deduction.uid))"
-                events.append(HouseholdChangeEvent(
+                appendEvent(
                     id: "admin-deduction-new-\(deduction.id)",
                     title: title,
-                    body: "-\(household.money(deduction.amountMinor)) · \(deduction.reason)"
-                ))
+                    body: "-\(household.money(deduction.amountMinor)) · \(deduction.reason)",
+                    route: .rewardWeek(memberUID: deduction.uid, weekKey: deduction.week)
+                )
             }
 
             for oldDeduction in previous.deductions where currentDeductions[oldDeduction.id] == nil {
-                events.append(HouseholdChangeEvent(
+                appendEvent(
                     id: "admin-deduction-removed-\(oldDeduction.id)",
                     title: "Deduction removed for \(memberName(oldDeduction.uid))",
-                    body: "+\(household.money(oldDeduction.amountMinor)) · \(oldDeduction.reason) was removed."
-                ))
+                    body: "+\(household.money(oldDeduction.amountMinor)) · \(oldDeduction.reason) was removed.",
+                    route: .rewardWeek(memberUID: oldDeduction.uid, weekKey: oldDeduction.week)
+                )
+            }
+
+            for reward in current.adHocRewards {
+                let old = prevAdHoc[reward.id]
+                if old == nil && reward.isReversed {
+                    if reward.reversedByUid != me && reward.createdByUid != me {
+                        let detail = (reward.reversalReason?.isEmpty == false)
+                            ? "\(reward.reason) (\(household.signedMoney(reward.amountMinor))) · Reversed: \(reward.reversalReason!)"
+                            : "\(reward.reason) (\(household.signedMoney(reward.amountMinor))) was reversed."
+                        appendEvent(
+                            id: "admin-adhoc-reversed-\(reward.id)",
+                            title: "Ad-hoc reward reversed for \(memberName(reward.uid))",
+                            body: detail,
+                            route: .rewardWeek(memberUID: reward.uid, weekKey: reward.week)
+                        )
+                    }
+                } else if old == nil && reward.createdByUid != me {
+                    let actor = !reward.createdByUid.isEmpty ? nameByID[reward.createdByUid] : nil
+                    let title: String
+                    if reward.amountMinor >= 0 {
+                        title = actor.map { "\($0) gave \(memberName(reward.uid)) a bonus" }
+                            ?? "Bonus reward for \(memberName(reward.uid))"
+                    } else {
+                        title = actor.map { "\($0) recorded a deduction for \(memberName(reward.uid))" }
+                            ?? "Deduction recorded for \(memberName(reward.uid))"
+                    }
+                    appendEvent(
+                        id: "admin-adhoc-new-\(reward.id)",
+                        title: title,
+                        body: "\(household.signedMoney(reward.amountMinor)) · \(reward.reason)",
+                        route: .rewardWeek(memberUID: reward.uid, weekKey: reward.week)
+                    )
+                } else if reward.isReversed && old?.isReversed != true && reward.reversedByUid != me {
+                    let actor = reward.reversedByUid.flatMap { nameByID[$0] }
+                    let title = actor.map { "\($0) reversed an ad-hoc reward for \(memberName(reward.uid))" }
+                        ?? "Ad-hoc reward reversed for \(memberName(reward.uid))"
+                    let detail = (reward.reversalReason?.isEmpty == false)
+                        ? "\(household.signedMoney(-reward.amountMinor)) · \(reward.reversalReason!)"
+                        : "\(household.signedMoney(-reward.amountMinor)) · \(reward.reason)"
+                    appendEvent(
+                        id: "admin-adhoc-reversed-\(reward.id)",
+                        title: title,
+                        body: detail,
+                        route: .rewardWeek(memberUID: reward.uid, weekKey: reward.week)
+                    )
+                }
             }
 
             for payout in current.payouts where payout.state == "paid" && prevPayouts[payout.id]?.state != "paid" && payout.paidByUid != me {
@@ -96,21 +328,24 @@ enum HouseholdChangeDetector {
                 let amount = payout.paidMinor ?? payout.lockedMinor ?? 0
                 let title = actor.map { "\($0) marked \(memberName(payout.uid))’s week paid" }
                     ?? "\(memberName(payout.uid))’s week was marked paid"
-                events.append(HouseholdChangeEvent(
+                let methodSuffix = payout.paymentMethod.map { " via \($0.displayName)" } ?? ""
+                appendEvent(
                     id: "admin-paid-\(payout.id)",
                     title: title,
-                    body: "\(household.money(amount)) · \(household.weekRangeLabel(for: payout.week))."
-                ))
+                    body: "\(household.money(amount))\(methodSuffix) · \(household.weekRangeLabel(for: payout.week)).",
+                    route: .rewardWeek(memberUID: payout.uid, weekKey: payout.week)
+                )
             }
 
             for person in current.members where person.id != me && person.active {
                 let wasActive = prevMembers[person.id]?.active == true
                 if !wasActive {
-                    events.append(HouseholdChangeEvent(
+                    appendEvent(
                         id: "admin-member-join-\(person.id)",
                         title: "\(person.displayName) joined \(household.name)",
-                        body: "They can now choose chores and submit proof photos."
-                    ))
+                        body: "They can now choose chores and submit proof photos.",
+                        route: .settings
+                    )
                 }
             }
         } else {
@@ -118,78 +353,135 @@ enum HouseholdChangeDetector {
             for sub in current.submissions where sub.uid == me {
                 let old = prevSubs[sub.id]
                 if sub.status == .approved && old?.status != .approved {
-                    events.append(HouseholdChangeEvent(
+                    let body = sub.displayComment.map { "\(sub.title) was approved · Note: \($0)" }
+                        ?? "\(sub.title) was approved toward your weekly reward."
+                    appendEvent(
                         id: "member-sub-approved-\(sub.id)-\(sub.revision)",
                         title: "Chore approved! +\(household.money(sub.amountMinor))",
-                        body: "\(sub.title) was approved toward your weekly reward."
-                    ))
+                        body: body,
+                        route: .submission(id: sub.id)
+                    )
+                } else if sub.status == .approved && old?.status == .approved && old?.amountMinor != sub.amountMinor {
+                    let oldAmt = household.money(old?.amountMinor ?? sub.usualAmountMinor)
+                    let newAmt = household.money(sub.amountMinor)
+                    let body = sub.displayComment.map { "\(sub.title): \(oldAmt) → \(newAmt) · Note: \($0)" }
+                        ?? "\(sub.title) reward changed from \(oldAmt) to \(newAmt)."
+                    appendEvent(
+                        id: "member-sub-amount-\(sub.id)-\(sub.revision)",
+                        title: "Reward updated: \(newAmt)",
+                        body: body,
+                        route: .submission(id: sub.id)
+                    )
                 } else if sub.status == .rejected && old?.status != .rejected {
                     let detail: String
-                    if let reason = sub.rejectionReason, !reason.isEmpty {
-                        detail = "Note: \(reason)"
+                    if let comment = sub.displayComment {
+                        detail = "Note: \(comment)"
                     } else {
                         detail = "Tap Activity to view details or submit again."
                     }
-                    events.append(HouseholdChangeEvent(
+                    appendEvent(
                         id: "member-sub-rejected-\(sub.id)-\(sub.revision)",
                         title: "\(sub.title) needs another look",
-                        body: detail
-                    ))
+                        body: detail,
+                        route: .submission(id: sub.id)
+                    )
                 }
             }
 
             for payout in current.payouts where payout.uid == me && payout.state == "paid" {
                 if prevPayouts[payout.id]?.state != "paid" {
                     let amount = payout.paidMinor ?? payout.lockedMinor ?? 0
-                    events.append(HouseholdChangeEvent(
+                    let methodSuffix = payout.paymentMethod.map { " via \($0.displayName)" } ?? ""
+                    appendEvent(
                         id: "member-paid-\(payout.id)",
                         title: "Reward paid: \(household.money(amount))",
-                        body: "\(household.weekRangeLabel(for: payout.week)) was marked paid."
-                    ))
+                        body: "\(household.weekRangeLabel(for: payout.week)) was marked paid\(methodSuffix).",
+                        route: .rewardWeek(memberUID: me, weekKey: payout.week)
+                    )
                 }
             }
 
             for deduction in current.deductions where deduction.uid == me {
                 if prevDeductions[deduction.id] == nil {
-                    events.append(HouseholdChangeEvent(
+                    appendEvent(
                         id: "member-deduction-new-\(deduction.id)",
                         title: "Reward deduction: -\(household.money(deduction.amountMinor))",
-                        body: "\(deduction.reason) · \(household.weekRangeLabel(for: deduction.week))"
-                    ))
+                        body: "\(deduction.reason) · \(household.weekRangeLabel(for: deduction.week))",
+                        route: .rewardWeek(memberUID: me, weekKey: deduction.week)
+                    )
                 }
             }
 
             for oldDeduction in previous.deductions where oldDeduction.uid == me {
                 if currentDeductions[oldDeduction.id] == nil {
-                    events.append(HouseholdChangeEvent(
+                    appendEvent(
                         id: "member-deduction-removed-\(oldDeduction.id)",
                         title: "Deduction removed: +\(household.money(oldDeduction.amountMinor))",
-                        body: "\(oldDeduction.reason) was removed from \(household.weekRangeLabel(for: oldDeduction.week))."
-                    ))
+                        body: "\(oldDeduction.reason) was removed from \(household.weekRangeLabel(for: oldDeduction.week)).",
+                        route: .rewardWeek(memberUID: me, weekKey: oldDeduction.week)
+                    )
+                }
+            }
+
+            for reward in current.adHocRewards where reward.uid == me {
+                let old = prevAdHoc[reward.id]
+                if old == nil && reward.isReversed {
+                    let detail = (reward.reversalReason?.isEmpty == false)
+                        ? "\(reward.reason) (\(household.signedMoney(reward.amountMinor))) was reversed: \(reward.reversalReason!)"
+                        : "\(reward.reason) (\(household.signedMoney(reward.amountMinor))) was granted and reversed."
+                    appendEvent(
+                        id: "member-adhoc-reversed-\(reward.id)",
+                        title: "Ad-hoc reward reversed",
+                        body: detail,
+                        route: .rewardWeek(memberUID: me, weekKey: reward.week)
+                    )
+                } else if old == nil {
+                    let actor = !reward.createdByUid.isEmpty ? nameByID[reward.createdByUid] : nil
+                    let prefix = reward.amountMinor >= 0 ? "Bonus reward" : "Reward deduction"
+                    let fromText = actor.map { "From \($0): " } ?? ""
+                    appendEvent(
+                        id: "member-adhoc-new-\(reward.id)",
+                        title: "\(prefix): \(household.signedMoney(reward.amountMinor))",
+                        body: "\(fromText)\(reward.reason) · \(household.weekRangeLabel(for: reward.week))",
+                        route: .rewardWeek(memberUID: me, weekKey: reward.week)
+                    )
+                } else if reward.isReversed && old?.isReversed != true {
+                    let detail = (reward.reversalReason?.isEmpty == false)
+                        ? "\(reward.reversalReason!) · \(household.weekRangeLabel(for: reward.week))"
+                        : "\(reward.reason) · \(household.weekRangeLabel(for: reward.week))"
+                    appendEvent(
+                        id: "member-adhoc-reversed-\(reward.id)",
+                        title: "Reward reversed: \(household.signedMoney(-reward.amountMinor))",
+                        body: detail,
+                        route: .rewardWeek(memberUID: me, weekKey: reward.week)
+                    )
                 }
             }
 
             for chore in current.chores where chore.active {
                 if let old = prevChores[chore.id] {
                     if !old.active {
-                        events.append(HouseholdChangeEvent(
+                        appendEvent(
                             id: "member-chore-restored-\(chore.id)",
                             title: "Chore available: \(chore.title)",
-                            body: "Reward: \(household.money(chore.amountMinor))."
-                        ))
+                            body: "Reward: \(household.money(chore.amountMinor)).",
+                            route: .chore(id: chore.id)
+                        )
                     } else if old.amountMinor != chore.amountMinor {
-                        events.append(HouseholdChangeEvent(
+                        appendEvent(
                             id: "member-chore-updated-\(chore.id)-\(chore.amountMinor)",
                             title: "Chore updated: \(chore.title)",
-                            body: "Reward: \(household.money(chore.amountMinor))."
-                        ))
+                            body: "Reward: \(household.money(chore.amountMinor)).",
+                            route: .chore(id: chore.id)
+                        )
                     }
                 } else {
-                    events.append(HouseholdChangeEvent(
+                    appendEvent(
                         id: "member-chore-new-\(chore.id)",
                         title: "New chore available",
-                        body: "\(chore.title) · \(household.money(chore.amountMinor))"
-                    ))
+                        body: "\(chore.title) · \(household.money(chore.amountMinor))",
+                        route: .chore(id: chore.id)
+                    )
                 }
             }
         }
@@ -258,6 +550,7 @@ final class HouseholdNotificationManager: ObservableObject {
             content.title = event.title
             content.body = event.body
             content.sound = .default
+            content.userInfo = event.route.userInfo(householdKey: event.householdKey, recipientUid: event.recipientUid)
             let request = UNNotificationRequest(identifier: event.id, content: content, trigger: nil)
             try? await center.add(request)
         }
@@ -268,6 +561,7 @@ final class HouseholdNotificationManager: ObservableObject {
             content.title = summary.title
             content.body = summary.body
             content.sound = .default
+            content.userInfo = summary.route.userInfo(householdKey: summary.householdKey, recipientUid: summary.recipientUid)
             let request = UNNotificationRequest(identifier: summary.id, content: content, trigger: nil)
             try? await center.add(request)
         }
@@ -277,10 +571,30 @@ final class HouseholdNotificationManager: ObservableObject {
         let preview = remaining.prefix(2).map(\.title).joined(separator: " · ")
         let idSuffix = remaining.map(\.id).joined(separator: "|")
         let digest = String(DomainValidation.sha256Hex(Data(idSuffix.utf8)).prefix(16))
+        let summaryRoute: AppNotificationRoute = {
+            let allRewards = !remaining.isEmpty && remaining.allSatisfy {
+                switch $0.route {
+                case .rewardWeek, .rewards: true
+                default: false
+                }
+            }
+            if allRewards { return .rewards }
+            let allChores = !remaining.isEmpty && remaining.allSatisfy {
+                switch $0.route {
+                case .chore, .chores: true
+                default: false
+                }
+            }
+            if allChores { return .chores }
+            return .home
+        }()
         return HouseholdChangeEvent(
             id: "overflow-\(digest)",
             title: "\(remaining.count) more updates in OzOChores",
-            body: preview.isEmpty ? "Open OzOChores to see the latest family activity." : preview
+            body: preview.isEmpty ? "Open OzOChores to see the latest family activity." : preview,
+            route: summaryRoute,
+            householdKey: remaining.first?.householdKey,
+            recipientUid: remaining.first?.recipientUid
         )
     }
 

@@ -184,20 +184,132 @@ extension Color {
     }
 }
 
+private struct InsideMainTabBarKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var insideMainTabBar: Bool {
+        get { self[InsideMainTabBarKey.self] }
+        set { self[InsideMainTabBarKey.self] = newValue }
+    }
+}
+
 private struct ThemedListBackgroundModifier: ViewModifier {
     let theme: AppTheme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.insideMainTabBar) private var insideMainTabBar
 
     func body(content: Content) -> some View {
+        let surface = theme.canvas(for: colorScheme)
         content
             .scrollContentBackground(.hidden)
-            .background(theme.canvas(for: colorScheme).ignoresSafeArea())
+            .scrollDismissesKeyboard(.interactively)
+            .background(surface.ignoresSafeArea())
+            .toolbarBackground(surface, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .contentMargins(.bottom, insideMainTabBar ? 20 : 16, for: .scrollContent)
+            .overlay(alignment: .bottom) {
+                if insideMainTabBar {
+                    // Sits strictly between tab content and iOS's floating Liquid Glass tab bar so scrolled rows never bleed behind the pill.
+                    GeometryReader { proxy in
+                        VStack(spacing: 0) {
+                            Spacer(minLength: 0)
+                            if proxy.safeAreaInsets.bottom > 0 {
+                                Divider()
+                                surface
+                                    .frame(height: proxy.safeAreaInsets.bottom)
+                            }
+                        }
+                        .ignoresSafeArea(edges: .bottom)
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
+    }
+}
+
+private struct KeyboardDoneToolbarModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        content.toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("Done") {
+                    UIApplication.shared.sendAction(
+                        #selector(UIResponder.resignFirstResponder),
+                        to: nil,
+                        from: nil,
+                        for: nil
+                    )
+                }
+                .fontWeight(.semibold)
+            }
+        }
+    }
+}
+
+/// Wraps chips onto subsequent lines instead of clipping mid-word at the trailing edge.
+/// Constrained width measurement ensures oversized chips at Accessibility text sizes wrap cleanly within the container width.
+struct WrappingChipLayout: Layout {
+    var horizontalSpacing: CGFloat = 8
+    var verticalSpacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        let childProposal = ProposedViewSize(width: maxWidth.isFinite ? maxWidth : nil, height: nil)
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(childProposal)
+            let clampedWidth = min(size.width, maxWidth)
+            if x > 0 && x + clampedWidth > maxWidth {
+                x = 0
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            usedWidth = max(usedWidth, x + clampedWidth)
+            rowHeight = max(rowHeight, size.height)
+            x += clampedWidth + horizontalSpacing
+        }
+        return CGSize(width: proposal.width ?? usedWidth, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let childProposal = ProposedViewSize(width: bounds.width, height: nil)
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(childProposal)
+            let clampedWidth = min(size.width, bounds.width)
+            if x > bounds.minX && x + clampedWidth > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            subview.place(
+                at: CGPoint(x: x, y: y),
+                proposal: ProposedViewSize(width: clampedWidth, height: size.height)
+            )
+            rowHeight = max(rowHeight, size.height)
+            x += clampedWidth + horizontalSpacing
+        }
     }
 }
 
 extension View {
+    /// Applies the themed background, opaque navigation bar chrome, interactive keyboard dismissal,
+    /// and automatic shared bottom scroll clearance when inside the main TabView.
     func themedListBackground(_ theme: AppTheme) -> some View {
         modifier(ThemedListBackgroundModifier(theme: theme))
+    }
+
+    func keyboardDoneToolbar() -> some View {
+        modifier(KeyboardDoneToolbarModifier())
     }
 }
 
@@ -207,6 +319,7 @@ struct RewardHeroCard: View {
     let weekLabel: String
     let earnedText: String
     let pendingText: String
+    var adHocText: String? = nil
     var deductedText: String? = nil
     let approvedCount: Int
     let pendingCount: Int
@@ -217,10 +330,11 @@ struct RewardHeroCard: View {
         let percent = Int((progress * 100).rounded())
         let headerTitle = memberName.map { "\($0) · \(weekLabel)" } ?? "This week · \(weekLabel)"
         let subtitle: String = {
-            if let deductedText {
-                return "Net earned · Pending \(pendingText) · Deductions -\(deductedText)"
-            }
-            return "Earned · Pending \(pendingText)"
+            var parts = [deductedText != nil || adHocText != nil ? "Net earned" : "Earned"]
+            parts.append("Pending \(pendingText)")
+            if let adHocText { parts.append("Bonuses \(adHocText)") }
+            if let deductedText { parts.append("Deductions -\(deductedText)") }
+            return parts.joined(separator: " · ")
         }()
 
         VStack(alignment: .leading, spacing: 14) {

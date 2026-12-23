@@ -65,6 +65,31 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         completionHandler([.banner, .list, .sound, .badge])
     }
 
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else {
+            completionHandler()
+            return
+        }
+        let request = response.notification.request
+        if let parsed = AppNotificationRoute.parse(
+            userInfo: request.content.userInfo,
+            identifier: request.identifier
+        ) {
+            Task { @MainActor in
+                NotificationRouteInbox.shared.receive(
+                    route: parsed.route,
+                    householdKey: parsed.householdKey,
+                    recipientUid: parsed.recipientUid
+                )
+            }
+        }
+        completionHandler()
+    }
+
     func application(
         _ application: UIApplication,
         didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
@@ -154,6 +179,7 @@ struct OzOChoresApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var store: ChoresStore
     @StateObject private var shareInbox = ShareInbox.shared
+    @StateObject private var notificationInbox = NotificationRouteInbox.shared
     @StateObject private var themeManager = ThemeManager()
 
     init() {
@@ -182,6 +208,7 @@ struct OzOChoresApp: App {
             SessionView()
                 .environmentObject(store)
                 .environmentObject(shareInbox)
+                .environmentObject(notificationInbox)
                 .environmentObject(themeManager)
                 .tint(themeManager.theme.accent)
                 .preferredColorScheme(themeManager.colorSchemePreference.swiftUIScheme)
@@ -382,9 +409,17 @@ private struct OnboardingView: View {
                         } label: {
                             LabeledContent("Time zone", value: TimeZone(identifier: timeZone)?.localizedName(for: .generic, locale: .current) ?? timeZone)
                         }
-                        Text("Reward weeks begin Sunday in this time zone. The currency and time zone cannot be changed later.")
+                        Text("Reward weeks start on Sunday in this time zone; you can pick another day later in Settings. The currency and time zone cannot be changed later.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
+                    let missingYourName = displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let missingFamilyName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let createMissingHint: String? = {
+                        if missingYourName && missingFamilyName { return "Enter your name and household name to create your household." }
+                        if missingYourName { return "Enter your name to create your household." }
+                        if missingFamilyName { return "Enter a household name to create your household." }
+                        return nil
+                    }()
                     Section {
                         Button("Create household") {
                             operation.run {
@@ -398,15 +433,21 @@ private struct OnboardingView: View {
                         }
                         .frame(maxWidth: .infinity)
                         .buttonStyle(.borderedProminent)
-                        .disabled(displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                  || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                  || operation.busy)
+                        .disabled(missingYourName || missingFamilyName || operation.busy)
+                    } footer: {
+                        if let createMissingHint {
+                            Label(createMissingHint, systemImage: "info.circle")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
                 OperationFeedback(status: operation)
             }
             .themedListBackground(themeManager.theme)
+            .keyboardDoneToolbar()
             .navigationTitle("Your household")
+            .navigationBarTitleDisplayMode(.inline)
             .sheet(isPresented: $showProximityJoin) {
                 MemberProximityJoinSheet { url in
                     Task { await store.acceptShare(url: url) }

@@ -4,7 +4,22 @@ import UIKit
 import UserNotifications
 
 struct HouseholdView: View {
+    private enum HomeRoute: Hashable {
+        case submission(id: String)
+    }
+
+    private enum ChoresRoute: Hashable {
+        case chore(id: String)
+    }
+
+    private enum RewardsRoute: Hashable {
+        case rewardWeek(memberUID: String, weekKey: String)
+    }
+
     @EnvironmentObject private var store: ChoresStore
+    @EnvironmentObject private var notificationInbox: NotificationRouteInbox
+    @EnvironmentObject private var themeManager: ThemeManager
+    @Environment(\.colorScheme) private var colorScheme
     let household: Household
     let member: Member
     @State private var selectedTab: MainTab = {
@@ -15,56 +30,135 @@ struct HouseholdView: View {
         #endif
         return .home
     }()
+    @State private var homePath = NavigationPath()
+    @State private var choresPath = NavigationPath()
+    @State private var rewardsPath = NavigationPath()
+    @State private var homeStackID = UUID()
+    @State private var choresStackID = UUID()
+    @State private var rewardsStackID = UUID()
+    @State private var settingsStackID = UUID()
+    @State private var navigationResetToken = UUID()
+    @State private var pendingRouteTask: Task<Void, Never>?
     @State private var selectedRewardMemberID: String?
     @State private var showingSettings = false
 
+    private var liveIsAdmin: Bool {
+        guard let uid = store.uid else { return member.isAdmin }
+        return store.isOwner || (store.memberRecord(for: uid)?.isAdmin ?? member.isAdmin)
+    }
+
     var body: some View {
-        let pendingCount = member.isAdmin ? store.submissions.filter { $0.status == .pending }.count : 0
+        let pendingCount = liveIsAdmin ? store.submissions.filter { $0.status == .pending }.count : 0
+        let tabSurface = themeManager.theme.canvas(for: colorScheme)
 
         TabView(selection: $selectedTab) {
-            NavigationStack {
-                HomeView(
-                    household: household,
-                    member: member,
-                    selectedTab: $selectedTab,
-                    selectedRewardMemberID: $selectedRewardMemberID,
-                    onOpenSettings: { showingSettings = true }
-                )
+            Group {
+                NavigationStack(path: $homePath) {
+                    HomeView(
+                        household: household,
+                        member: member,
+                        selectedTab: $selectedTab,
+                        selectedRewardMemberID: $selectedRewardMemberID,
+                        navigationResetToken: navigationResetToken,
+                        onOpenSettings: { showingSettings = true }
+                    )
+                    .navigationDestination(for: HomeRoute.self) { route in
+                        switch route {
+                        case .submission(let id):
+                            SubmissionDetails(
+                                household: household,
+                                submissionID: id,
+                                reviewing: liveIsAdmin
+                            )
+                        }
+                    }
+                }
+                .id(homeStackID)
             }
+            .toolbarBackground(tabSurface, for: .tabBar)
+            .toolbarBackground(.visible, for: .tabBar)
             .tabItem { Label("Home", systemImage: "house") }
             .tag(MainTab.home)
             .badge(pendingCount)
 
-            NavigationStack {
-                ChoreCatalog(
-                    household: household,
-                    isAdmin: member.isAdmin,
-                    onOpenSettings: { showingSettings = true }
-                )
+            Group {
+                NavigationStack(path: $choresPath) {
+                    ChoreCatalog(
+                        household: household,
+                        isAdmin: liveIsAdmin,
+                        navigationResetToken: navigationResetToken,
+                        onOpenSettings: { showingSettings = true }
+                    )
+                    .navigationDestination(for: ChoresRoute.self) { route in
+                        switch route {
+                        case .chore(let id):
+                            ChoreNotificationDestinationView(
+                                household: household,
+                                choreID: id,
+                                fallbackIsAdmin: member.isAdmin
+                            )
+                        }
+                    }
+                }
+                .id(choresStackID)
             }
+            .toolbarBackground(tabSurface, for: .tabBar)
+            .toolbarBackground(.visible, for: .tabBar)
             .tabItem { Label("Chores", systemImage: "checklist") }
             .tag(MainTab.chores)
 
-            NavigationStack {
-                RewardsView(
-                    household: household,
-                    isAdmin: member.isAdmin,
-                    selectedMember: $selectedRewardMemberID,
-                    onOpenSettings: { showingSettings = true }
-                )
+            Group {
+                NavigationStack(path: $rewardsPath) {
+                    RewardsView(
+                        household: household,
+                        isAdmin: liveIsAdmin,
+                        selectedMember: $selectedRewardMemberID,
+                        navigationResetToken: navigationResetToken,
+                        onOpenSettings: { showingSettings = true }
+                    )
+                    .navigationDestination(for: RewardsRoute.self) { route in
+                        switch route {
+                        case .rewardWeek(let memberUID, let weekKey):
+                            RewardWeekDetailView(
+                                household: household,
+                                memberUID: memberUID,
+                                weekKey: weekKey,
+                                isAdmin: liveIsAdmin
+                            )
+                        }
+                    }
+                }
+                .id(rewardsStackID)
             }
+            .toolbarBackground(tabSurface, for: .tabBar)
+            .toolbarBackground(.visible, for: .tabBar)
             .tabItem { Label("Rewards", systemImage: "gift") }
             .tag(MainTab.rewards)
         }
+        .environment(\.insideMainTabBar, true)
+        .onAppear { handlePendingNotificationIfNeeded() }
+        .onChange(of: notificationInbox.pending) { _, _ in
+            handlePendingNotificationIfNeeded()
+        }
+        .onDisappear {
+            pendingRouteTask?.cancel()
+            pendingRouteTask = nil
+        }
         .sheet(isPresented: $showingSettings) {
             NavigationStack {
-                HouseholdSettings(household: household, member: member)
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Done") { showingSettings = false }
-                        }
+                HouseholdSettings(
+                    household: household,
+                    member: member,
+                    navigationResetToken: navigationResetToken
+                )
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { showingSettings = false }
                     }
+                }
             }
+            .id(settingsStackID)
+            .environment(\.insideMainTabBar, false)
             .environmentObject(store)
         }
         .safeAreaInset(edge: .top) {
@@ -85,6 +179,178 @@ struct HouseholdView: View {
                 .padding(.vertical, 8)
                 .background(.ultraThinMaterial)
                 .overlay(alignment: .bottom) { Divider() }
+            }
+        }
+    }
+
+    private func handlePendingNotificationIfNeeded() {
+        guard let pending = notificationInbox.consume() else { return }
+        if let targetHouseholdKey = pending.householdKey,
+           !targetHouseholdKey.isEmpty,
+           targetHouseholdKey != household.instanceKey {
+            return
+        }
+        if let targetRecipient = pending.recipientUid,
+           !targetRecipient.isEmpty,
+           let currentUID = store.uid,
+           targetRecipient != currentUID {
+            return
+        }
+        pendingRouteTask?.cancel()
+
+        // Reset every tab's NavigationStack identity and dismiss any open sheets/modals so
+        // value-less NavigationLink destinations and child sheets never linger behind the route.
+        let keepSettingsOpen = (pending.route == .settings && showingSettings)
+        let dismissingSettings = showingSettings && !keepSettingsOpen
+        if !keepSettingsOpen {
+            showingSettings = false
+        } else {
+            settingsStackID = UUID()
+        }
+        homePath = NavigationPath()
+        choresPath = NavigationPath()
+        rewardsPath = NavigationPath()
+        homeStackID = UUID()
+        choresStackID = UUID()
+        rewardsStackID = UUID()
+        navigationResetToken = UUID()
+
+        let settleDelayMs: Int = dismissingSettings ? 220 : 150
+
+        switch pending.route {
+        case .home:
+            selectedTab = .home
+        case .chores:
+            selectedTab = .chores
+        case .rewards:
+            selectedTab = .rewards
+        case .settings:
+            selectedTab = .home
+            if !keepSettingsOpen {
+                pendingRouteTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(settleDelayMs))
+                    guard !Task.isCancelled else { return }
+                    showingSettings = true
+                }
+            }
+        case .submission(let id):
+            let switchingTab = selectedTab != .home
+            selectedTab = .home
+            pendingRouteTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(switchingTab ? max(settleDelayMs, 150) : settleDelayMs))
+                guard !Task.isCancelled else { return }
+                let existing = store.submissions.first { $0.id == id }
+                let needsAdminCheck = !store.isOwner && liveIsAdmin && (existing == nil || existing?.uid != store.uid)
+                if needsAdminCheck {
+                    await store.refresh()
+                    guard !Task.isCancelled else { return }
+                }
+                if let resolved = store.submissions.first(where: { $0.id == id }),
+                   !liveIsAdmin && resolved.uid != store.uid {
+                    return
+                }
+                homePath.append(HomeRoute.submission(id: id))
+            }
+        case .chore(let id):
+            let switchingTab = selectedTab != .chores
+            selectedTab = .chores
+            pendingRouteTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(switchingTab ? max(settleDelayMs, 150) : settleDelayMs))
+                guard !Task.isCancelled else { return }
+                if !store.isOwner && liveIsAdmin {
+                    await store.refresh()
+                    guard !Task.isCancelled else { return }
+                }
+                choresPath.append(ChoresRoute.chore(id: id))
+            }
+        case .rewardWeek(let memberUID, let weekKey):
+            let switchingTab = selectedTab != .rewards
+            selectedTab = .rewards
+            pendingRouteTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(switchingTab ? max(settleDelayMs, 150) : settleDelayMs))
+                guard !Task.isCancelled else { return }
+                let targetsOtherMember = memberUID != (store.uid ?? member.id)
+                if targetsOtherMember && !store.isOwner && liveIsAdmin {
+                    await store.refresh()
+                    guard !Task.isCancelled else { return }
+                }
+                guard liveIsAdmin || memberUID == (store.uid ?? member.id) else {
+                    return
+                }
+                if liveIsAdmin {
+                    selectedRewardMemberID = memberUID
+                }
+                rewardsPath.append(RewardsRoute.rewardWeek(memberUID: memberUID, weekKey: weekKey))
+            }
+        }
+    }
+}
+
+private struct ChoreNotificationDestinationView: View {
+    @EnvironmentObject private var store: ChoresStore
+    @EnvironmentObject private var themeManager: ThemeManager
+    let household: Household
+    let choreID: String
+    let fallbackIsAdmin: Bool
+    @State private var loadState: LoadState = .loading
+    @State private var retryToken = UUID()
+
+    private enum LoadState: Equatable {
+        case loading
+        case failed(String)
+        case notFound
+    }
+
+    private var liveIsAdmin: Bool {
+        guard let uid = store.uid else { return fallbackIsAdmin }
+        return store.isOwner || (store.memberRecord(for: uid)?.isAdmin ?? fallbackIsAdmin)
+    }
+
+    var body: some View {
+        if let chore = store.chores.first(where: { $0.id == choreID }) {
+            if liveIsAdmin {
+                ChoreDetails(household: household, chore: chore)
+            } else {
+                SubmissionForm(household: household, chore: chore)
+            }
+        } else {
+            Group {
+                switch loadState {
+                case .loading:
+                    ProgressView("Loading chore…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                case .failed(let message):
+                    ContentUnavailableView {
+                        Label("Could not load chore", systemImage: "exclamationmark.icloud")
+                    } description: {
+                        Text(message)
+                    } actions: {
+                        Button("Try again") {
+                            loadState = .loading
+                            retryToken = UUID()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                case .notFound:
+                    ContentUnavailableView(
+                        "Chore unavailable",
+                        systemImage: "checklist",
+                        description: Text("This chore is no longer active.")
+                    )
+                }
+            }
+            .themedListBackground(themeManager.theme)
+            .navigationTitle("Chore")
+            .navigationBarTitleDisplayMode(.inline)
+            .task(id: "\(choreID)-\(retryToken.uuidString)") {
+                loadState = .loading
+                await store.refresh()
+                guard !Task.isCancelled else { return }
+                if let syncError = store.syncError {
+                    loadState = .failed(syncError)
+                } else {
+                    loadState = .notFound
+                }
             }
         }
     }
@@ -156,15 +422,19 @@ private struct HouseholdSettings: View {
     @Environment(\.scenePhase) private var scenePhase
     let household: Household
     let member: Member
+    let navigationResetToken: UUID
     @State private var inviteOperation = OperationStatus()
     @State private var syncOperation = OperationStatus()
     @State private var membershipOperation = OperationStatus()
     @State private var shareSession: ShareSession?
     @State private var linkInviteSession: LinkInviteSession?
     @State private var pendingOpenManageSharing = false
+    @State private var activeInviteToken = UUID()
     @State private var confirmLeave = false
     @State private var confirmDelete = false
     @State private var memberToRemove: Member?
+    @State private var editingPayoutMember: Member?
+    @State private var adHocRewardMember: Member?
     @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
     @ObservedObject private var notifications = HouseholdNotificationManager.shared
 
@@ -174,18 +444,53 @@ private struct HouseholdSettings: View {
                 LabeledContent("Name", value: household.name)
                 LabeledContent("Currency", value: household.currency)
                 LabeledContent("Time zone", value: household.localizedTimeZoneName)
-                Text("Reward weeks start on Sunday. Payments happen outside the app.")
+                Text("Reward weeks start on \(Household.weekdayName(household.weekStartDay(on: Date()))). Payments happen outside the app.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             if member.isAdmin {
                 Section {
+                    NavigationLink {
+                        HouseRulesView(household: household)
+                    } label: {
+                        Label("House rules", systemImage: "list.bullet.clipboard")
+                    }
+                } footer: {
+                    Text("Photo limits, late chores, review checks, and the day reward weeks start.")
+                }
+                Section {
                     ForEach(store.members) { person in
                         let isOwnerPerson = person.id == household.adminUid
-                        LabeledContent {
-                            Text(isOwnerPerson ? "Owner · Admin" : (person.isAdmin ? "Co-Admin" : "Member"))
-                                .foregroundStyle(.secondary)
-                        } label: {
-                            Text(person.displayName)
+                        Group {
+                            if !person.isAdmin && FeatureFlags.payoutMethodsEnabled {
+                                Button {
+                                    editingPayoutMember = person
+                                } label: {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(person.displayName)
+                                                .foregroundStyle(.primary)
+                                            Text(person.payoutConfig?.summaryText ?? "Payout method: Not set")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Text("Member")
+                                            .foregroundStyle(.secondary)
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            } else {
+                                LabeledContent {
+                                    Text(isOwnerPerson ? "Owner · Admin" : (person.isAdmin ? "Co-Admin" : "Member"))
+                                        .foregroundStyle(.secondary)
+                                } label: {
+                                    Text(person.displayName)
+                                }
+                            }
                         }
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             if store.isOwner && !isOwnerPerson {
@@ -199,6 +504,12 @@ private struct HouseholdSettings: View {
                                 }
                                 .tint(.blue)
                             }
+                            if !person.isAdmin {
+                                Button("Bonus / Deduct") {
+                                    adHocRewardMember = person
+                                }
+                                .tint(.green)
+                            }
                         }
                     }
                     if store.supportsSharing && store.isOwner {
@@ -208,14 +519,18 @@ private struct HouseholdSettings: View {
                                 .foregroundStyle(.orange)
                         }
                         Button("Tap phones to invite", systemImage: "iphone.radiowaves.left.and.right") {
+                            let inviteToken = activeInviteToken
                             inviteOperation.run {
                                 let (url, _, _) = try await store.fetchOrCreateLinkShare()
+                                guard activeInviteToken == inviteToken else { return }
                                 linkInviteSession = LinkInviteSession(url: url)
                             }
                         }.disabled(inviteOperation.busy)
                         Button("Manage iCloud sharing", systemImage: "person.2.badge.gearshape") {
+                            let inviteToken = activeInviteToken
                             inviteOperation.run {
                                 let (share, container) = try await store.fetchOrCreateShare()
+                                guard activeInviteToken == inviteToken else { return }
                                 shareSession = ShareSession(share: share, container: container)
                             }
                         }.disabled(inviteOperation.busy)
@@ -225,7 +540,11 @@ private struct HouseholdSettings: View {
                     Text("Members")
                 } footer: {
                     if store.isOwner {
-                        Text("Swipe a member left to promote them to Co-Admin or remove them. Hold two iPhones together (in-app proximity tap or AirDrop), scan the QR code, or use Manage iCloud sharing for private per-person invites.")
+                        Text(FeatureFlags.payoutMethodsEnabled
+                            ? "Tap a member to edit their payout method. Swipe a member left to promote them to Co-Admin or remove them. Hold two iPhones together (in-app proximity tap or AirDrop), scan the QR code, or use Manage iCloud sharing for private per-person invites."
+                            : "Swipe a member left to promote them to Co-Admin or remove them. Hold two iPhones together (in-app proximity tap or AirDrop), scan the QR code, or use Manage iCloud sharing for private per-person invites.")
+                    } else if FeatureFlags.payoutMethodsEnabled {
+                        Text("Tap a member to view or edit their payout method.")
                     }
                 }
                 if !store.formerMembers.isEmpty {
@@ -235,6 +554,39 @@ private struct HouseholdSettings: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                }
+            } else if FeatureFlags.payoutMethodsEnabled {
+                let liveSelf = store.memberRecord(for: member.id) ?? member
+                Section {
+                    Button {
+                        editingPayoutMember = liveSelf
+                    } label: {
+                        HStack {
+                            Label {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(liveSelf.payoutConfig?.effectiveDisplayName ?? "Set up payout method")
+                                        .foregroundStyle(.primary)
+                                    Text(liveSelf.payoutConfig?.recipientDetail
+                                        ?? PayoutMethodKind.setupPromptSubtitle(for: household.currency))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            } icon: {
+                                Image(systemName: liveSelf.payoutConfig?.method.systemImage ?? "creditcard.and.123")
+                                    .foregroundStyle(.tint)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                } header: {
+                    Text("My payout method")
+                } footer: {
+                    Text("Stored privately in your household’s iCloud zone so family admins can send your weekly rewards.")
                 }
             }
             Section("Appearance") {
@@ -252,6 +604,22 @@ private struct HouseholdSettings: View {
                             )
                         LabeledContent("Theme", value: themeManager.theme.name)
                     }
+                }
+            }
+            if member.isAdmin {
+                Section {
+                    Picker("Flag tasks under", selection: $store.adminShortTaskThresholdMinutes) {
+                        Text("Off").tag(0)
+                        Text("2 minutes").tag(2)
+                        Text("3 minutes").tag(3)
+                        Text("5 minutes (default)").tag(5)
+                        Text("10 minutes").tag(10)
+                        Text("15 minutes").tag(15)
+                    }
+                } header: {
+                    Text("Review alerts")
+                } footer: {
+                    Text("Submissions with Before and After photos taken faster than this threshold are highlighted for your review. You can also set a custom threshold per chore. Nothing is lowered automatically.")
                 }
             }
             Section {
@@ -326,8 +694,10 @@ private struct HouseholdSettings: View {
         .sheet(item: $linkInviteSession, onDismiss: {
             if pendingOpenManageSharing {
                 pendingOpenManageSharing = false
+                let inviteToken = activeInviteToken
                 inviteOperation.run {
                     let (share, container) = try await store.fetchOrCreateShare()
+                    guard activeInviteToken == inviteToken else { return }
                     shareSession = ShareSession(share: share, container: container)
                 }
             }
@@ -339,6 +709,26 @@ private struct HouseholdSettings: View {
                     pendingOpenManageSharing = true
                 }
             )
+            .environmentObject(store)
+        }
+        .sheet(item: $editingPayoutMember) { person in
+            NavigationStack {
+                MemberPayoutSetupSheet(
+                    household: household,
+                    targetMember: person,
+                    isEditingSelf: !member.isAdmin && person.id == store.uid
+                )
+            }
+            .environmentObject(store)
+        }
+        .sheet(item: $adHocRewardMember) { person in
+            NavigationStack {
+                RewardAdjustmentSheet(
+                    household: household,
+                    initialMemberID: person.id
+                )
+            }
+            .environment(\.insideMainTabBar, false)
             .environmentObject(store)
         }
         .sheet(item: $shareSession) { session in
@@ -367,6 +757,20 @@ private struct HouseholdSettings: View {
             }
         } message: { person in
             Text("\(person.displayName) will no longer appear in active rewards or submit chores. Also remove them in Manage iCloud sharing to revoke iCloud zone access.")
+        }
+        .onChange(of: navigationResetToken) { _, _ in
+            activeInviteToken = UUID()
+            pendingOpenManageSharing = false
+            linkInviteSession = nil
+            shareSession = nil
+            editingPayoutMember = nil
+            adHocRewardMember = nil
+            memberToRemove = nil
+            confirmLeave = false
+            confirmDelete = false
+            inviteOperation.error = nil
+            syncOperation.error = nil
+            membershipOperation.error = nil
         }
         .confirmationDialog("Leave \(household.name)?", isPresented: $confirmLeave, titleVisibility: .visible) {
             Button("Leave household", role: .destructive) {
@@ -409,6 +813,7 @@ private struct ChoreCatalog: View {
     @EnvironmentObject private var themeManager: ThemeManager
     let household: Household
     let isAdmin: Bool
+    var navigationResetToken: UUID = UUID()
     let onOpenSettings: () -> Void
     @State private var adding = false
     @State private var editingChore: Chore?
@@ -605,12 +1010,19 @@ private struct ChoreCatalog: View {
                         }
 
                         if !memberDoneToday.isEmpty {
-                            Section("Done today (\(memberDoneToday.count))") {
+                            Section {
                                 ForEach(memberDoneToday) { chore in
                                     doneTodayChoreRow(
                                         chore,
-                                        doneByMe: submittedTodayIDs.contains(chore.id)
+                                        doneByMe: submittedTodayIDs.contains(chore.id),
+                                        openPastDays: store.openRecentDays(for: chore, endingAt: now, household: household)
                                     )
+                                }
+                            } header: {
+                                Text("Done today (\(memberDoneToday.count))")
+                            } footer: {
+                                if household.rules.lateSubmissionDays != 0 {
+                                    Text("Tap any chore below if you still need to submit photos from an earlier open day.")
                                 }
                             }
                         }
@@ -624,7 +1036,7 @@ private struct ChoreCatalog: View {
                 }
             }
             .themedListBackground(themeManager.theme)
-            .searchable(text: $searchText, prompt: "Search chores")
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search chores")
             .onChange(of: store.archivedChores.isEmpty) { _, isEmpty in
                 if isEmpty && adminFilter != .active {
                     adminFilter = .active
@@ -649,6 +1061,7 @@ private struct ChoreCatalog: View {
             }
         }
         .navigationTitle("Chores")
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if isAdmin {
@@ -659,60 +1072,81 @@ private struct ChoreCatalog: View {
         }
         .sheet(isPresented: $showingMarketplace) {
             ChoreMarketplaceView(household: household)
+                .environment(\.insideMainTabBar, false)
                 .environmentObject(store)
         }
         .sheet(isPresented: $adding) {
             NavigationStack { ChoreEditor(household: household, chore: nil) }
+                .environment(\.insideMainTabBar, false)
         }
         .sheet(item: $editingChore) { chore in
             NavigationStack { ChoreEditor(household: household, chore: chore) }
+                .environment(\.insideMainTabBar, false)
+        }
+        .onChange(of: navigationResetToken) { _, _ in
+            adding = false
+            editingChore = nil
+            showingMarketplace = false
         }
     }
 
-    private func doneTodayChoreRow(_ chore: Chore, doneByMe: Bool) -> some View {
-        let badgeText = doneByMe ? "Done by you" : "Done today"
+    private func doneTodayChoreRow(_ chore: Chore, doneByMe: Bool, openPastDays: [Date]) -> some View {
+        let badgeText = doneByMe ? "Done today" : "Family limit today"
         let badgeColor: Color = doneByMe ? .green : .secondary
-        return HStack(alignment: .center, spacing: 12) {
-            Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(badgeColor)
-                .font(.body)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(chore.title)
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(.secondary)
-                HStack(spacing: 8) {
-                    if let limit = chore.dailyLimit {
-                        HStack(spacing: 3) {
-                            Image(systemName: "repeat")
-                            Text("Max \(limit)/day · \(chore.dailyLimitScope.shortLabel)").lineLimit(1)
-                        }
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: true, vertical: false)
+        let openSummary: String? = {
+            guard !openPastDays.isEmpty else { return nil }
+            let labels = openPastDays.prefix(3).map { household.dayLabel(for: $0) }
+            let suffix = openPastDays.count > 3 ? " +\(openPastDays.count - 3) more" : ""
+            return "Still open: \(labels.joined(separator: ", "))\(suffix)"
+        }()
+        return NavigationLink {
+            SubmissionForm(household: household, chore: chore)
+        } label: {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(badgeColor)
+                    .font(.body)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(chore.title)
+                        .font(.body.weight(.medium))
+                    if let openSummary {
+                        Text(openSummary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    Text(badgeText)
-                        .font(.caption2.weight(.semibold))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(badgeColor.opacity(0.15), in: Capsule())
-                        .foregroundStyle(badgeColor)
+                    HStack(spacing: 8) {
+                        if let limit = chore.dailyLimit {
+                            HStack(spacing: 3) {
+                                Image(systemName: "repeat")
+                                Text("Max \(limit)/day · \(chore.dailyLimitScope.shortLabel)").lineLimit(1)
+                            }
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                        Text(badgeText)
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(badgeColor.opacity(0.15), in: Capsule())
+                            .foregroundStyle(badgeColor)
+                    }
                 }
+                Spacer(minLength: 8)
+                Text(household.money(chore.amountMinor))
+                    .font(.subheadline.weight(.semibold))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+                    .foregroundStyle(.tint)
             }
-            Spacer(minLength: 8)
-            Text(household.money(chore.amountMinor))
-                .font(.subheadline.weight(.semibold))
-                .monospacedDigit()
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .layoutPriority(1)
-                .foregroundStyle(.secondary)
         }
-        .opacity(0.72)
-        .allowsHitTesting(false)
-        .accessibilityElement(children: .combine)
-        .accessibilityHint("Already completed for today and unavailable to select")
+        .accessibilityHint(openPastDays.isEmpty
+            ? "Already submitted for today."
+            : "Already submitted for today. Open to submit photos from another open day.")
     }
 
     private func choreRow(_ chore: Chore, submittedTodayIDs: Set<String>, weeklyCompletions: Int) -> some View {
@@ -813,6 +1247,13 @@ struct ChoreDetails: View {
                         "Daily limit",
                         value: current.dailyLimit.map { "\($0) per day (\(current.dailyLimitScope.title.lowercased()))" } ?? "Unlimited"
                     )
+                    LabeledContent("Short-task alert") {
+                        if let custom = current.shortTaskThresholdMinutes {
+                            Text(custom == 0 ? "Off" : "Under \(custom) min")
+                        } else {
+                            Text("Default (under \(store.adminShortTaskThresholdMinutes) min)")
+                        }
+                    }
                     Text("Family members select this chore with its assigned reward value and submit before and after photos for your review.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
@@ -856,6 +1297,8 @@ struct ChoreEditor: View {
     @State private var details: String
     @State private var dailyLimit: Int
     @State private var dailyLimitScope: DailyLimitScope
+    /// -1 = use admin default (nil); 0 = off; >0 = custom minutes.
+    @State private var shortThresholdChoice: Int
     @State private var operation = OperationStatus()
     @FocusState private var titleFocused: Bool
 
@@ -871,14 +1314,21 @@ struct ChoreEditor: View {
         _details = State(initialValue: chore?.details ?? template?.instructions ?? "")
         _dailyLimit = State(initialValue: chore != nil ? (chore?.dailyLimit ?? 0) : (template?.dailyLimit ?? 1))
         _dailyLimitScope = State(initialValue: chore?.dailyLimitScope ?? template?.dailyLimitScope ?? .household)
+        _shortThresholdChoice = State(initialValue: chore?.shortTaskThresholdMinutes ?? -1)
     }
 
     var body: some View {
-        let canSave = !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !amount.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !operation.busy
+        let missingTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let missingAmount = amount.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let missingHint: String? = {
+            if missingTitle && missingAmount { return "Enter a chore name and reward amount to enable Save." }
+            if missingTitle { return "Enter a chore name to enable Save." }
+            if missingAmount { return "Enter a reward amount to enable Save." }
+            return nil
+        }()
+        let canSave = !missingTitle && !missingAmount && !operation.busy
         Form {
-            Section("Chore") {
+            Section {
                 TextField("Chore name", text: $title)
                     .focused($titleFocused)
                 HStack {
@@ -887,6 +1337,14 @@ struct ChoreEditor: View {
                         .font(.subheadline.weight(.medium))
                     TextField("Reward (\(household.currency))", text: $amount)
                         .keyboardType(.decimalPad)
+                }
+            } header: {
+                Text("Chore")
+            } footer: {
+                if let missingHint {
+                    Label(missingHint, systemImage: "info.circle")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
             }
             Section {
@@ -906,6 +1364,15 @@ struct ChoreEditor: View {
                     }
                     .pickerStyle(.segmented)
                 }
+                Picker("Flag short completion", selection: $shortThresholdChoice) {
+                    Text("Use default (\(store.adminShortTaskThresholdMinutes) min)").tag(-1)
+                    Text("Off").tag(0)
+                    Text("Under 2 min").tag(2)
+                    Text("Under 3 min").tag(3)
+                    Text("Under 5 min").tag(5)
+                    Text("Under 10 min").tag(10)
+                    Text("Under 15 min").tag(15)
+                }
             } header: {
                 Text("Optional details")
             } footer: {
@@ -918,6 +1385,7 @@ struct ChoreEditor: View {
             OperationFeedback(status: operation)
         }
         .themedListBackground(themeManager.theme)
+        .keyboardDoneToolbar()
         .navigationTitle(chore != nil ? "Edit chore" : (template != nil ? "Customize chore" : "New chore"))
         .navigationBarTitleDisplayMode(.inline)
         .interactiveDismissDisabled(operation.busy)
@@ -936,7 +1404,8 @@ struct ChoreEditor: View {
                             amountMinor: try household.minorUnits(amount),
                             details: details,
                             dailyLimit: dailyLimit > 0 ? dailyLimit : nil,
-                            dailyLimitScope: dailyLimitScope
+                            dailyLimitScope: dailyLimitScope,
+                            shortTaskThresholdMinutes: shortThresholdChoice >= 0 ? shortThresholdChoice : nil
                         )
                         dismiss()
                     }

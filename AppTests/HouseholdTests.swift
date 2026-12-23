@@ -515,7 +515,7 @@ final class HouseholdTests: XCTestCase {
         )
     }
 
-    func testPhotoExifTimestampExtractionAndThreeHourWindow() throws {
+    func testPhotoExifTimestampExtractionAndLongGapWarning() throws {
         let withExif = makeJPEG(color: .systemTeal, exifDate: "2026:12:22 13:20:00", exifOffset: "+02:00")
         let withoutExif = makeJPEG(color: .systemGray)
 
@@ -527,23 +527,286 @@ final class HouseholdTests: XCTestCase {
         let household = Household(name: "Omera", currency: "EGP", digits: 2, timeZone: "Africa/Cairo", createdAt: .distantPast)
         let now = try Date("2026-12-22T14:00:00Z", strategy: .iso8601)
 
+        func completion(_ before: Date, _ after: Date) throws -> Date {
+            try DomainValidation.validateMultiPhotoTimestamps(before: [before], after: [after], household: household, now: now).completedAt
+        }
+
         // 25 minutes apart on same day: valid
         let b1 = try Date("2026-12-22T11:00:00Z", strategy: .iso8601)
         let a1 = try Date("2026-12-22T11:25:00Z", strategy: .iso8601)
-        let valid = try DomainValidation.validatePhotoTimestamps(before: b1, after: a1, household: household, now: now)
-        XCTAssertEqual(valid.completedAt, a1)
+        XCTAssertEqual(try completion(b1, a1), a1)
 
         // 45 minutes crossing midnight: valid
         let bMidnight = try Date("2026-12-21T21:45:00Z", strategy: .iso8601) // 23:45 Cairo
         let aMidnight = try Date("2026-12-21T22:30:00Z", strategy: .iso8601) // 00:30 Cairo
-        _ = try DomainValidation.validatePhotoTimestamps(before: bMidnight, after: aMidnight, household: household, now: now)
+        _ = try completion(bMidnight, aMidnight)
 
         // After before Before: rejected
-        XCTAssertThrowsError(try DomainValidation.validatePhotoTimestamps(before: a1, after: b1, household: household, now: now))
+        XCTAssertThrowsError(try completion(a1, b1))
 
-        // More than 3 hours apart (3h 5m): rejected
-        let tooLate = b1.addingTimeInterval(3 * 3600 + 300)
-        XCTAssertThrowsError(try DomainValidation.validatePhotoTimestamps(before: b1, after: tooLate, household: household, now: now))
+        // More than 3 hours apart: the member is warned but can still submit
+        let morning = try Date("2026-12-22T08:00:00Z", strategy: .iso8601)
+        let threeHours = morning.addingTimeInterval(3 * 3600)
+        XCTAssertFalse(household.rules.isLongPhotoGap(before: morning, after: threeHours))
+        XCTAssertTrue(household.rules.isLongPhotoGap(before: morning, after: threeHours.addingTimeInterval(1)))
+        XCTAssertEqual(try completion(morning, threeHours.addingTimeInterval(7200)), threeHours.addingTimeInterval(7200))
+
+        var rules = household.rules
+        rules.photoGapWarningHours = 0
+        XCTAssertFalse(rules.isLongPhotoGap(before: morning, after: morning.addingTimeInterval(40 * 3600)))
+    }
+
+    func testChangingWeekStartOnlyMovesFutureDaysAndNeverOverlapsWeeks() throws {
+        let noon = try Date("2026-12-20T12:00:00Z", strategy: .iso8601)
+        func day(_ offset: Int) -> Date { noon.addingTimeInterval(TimeInterval(offset * 86400)) }
+
+        func check(_ old: Household, _ new: Household, today: Int, target: Int, line: UInt = #line) throws {
+            // Tomorrow stays put too, so a save that lands after midnight can't move a day that has begun
+            for offset in -14...(today + 1) {
+                XCTAssertEqual(new.week(containing: day(offset)), old.week(containing: day(offset)), "settled day moved", line: line)
+            }
+            // Walk forward: each week follows the one before it, lasts 4–10 days, and its label ends the day before the next one.
+            var start = -14
+            for offset in -13...45 where new.week(containing: day(offset)) != new.week(containing: day(offset - 1)) {
+                XCTAssertEqual(new.week(containing: day(offset)), new.dayKey(for: day(offset)), line: line)
+                if start > -14 {
+                    XCTAssertTrue((4...10).contains(offset - start), "\(offset - start)-day week", line: line)
+                    let lastDay = String(new.dayKey(for: day(offset - 1)).suffix(2).drop { $0 == "0" })
+                    XCTAssertTrue(new.weekRangeLabel(for: new.week(containing: day(start))).contains(lastDay), line: line)
+                }
+                start = offset
+            }
+            XCTAssertEqual(DayKey.weekday(of: new.week(containing: day(45))), target, line: line)
+        }
+
+        let sundays = Household(name: "Omera", currency: "EGP", digits: 2, timeZone: "UTC", createdAt: .distantPast)
+        for today in 0...6 {
+            for target in 1...7 {
+                var changed = sundays
+                changed.rules = try sundays.rules(applying: [.weekStartDay(target)], now: day(today))
+                try check(sundays, changed, today: today, target: target)
+            }
+        }
+
+        // Picking the old day again before the change begins cancels it
+        var saturdays = sundays
+        saturdays.rules = try sundays.rules(applying: [.weekStartDay(7)], now: day(3))
+        XCTAssertEqual(saturdays.rules.weekStarts, [WeekStart(from: "2026-12-26", weekday: 7)])
+        XCTAssertEqual(try saturdays.rules(applying: [.weekStartDay(1)], now: day(4)), sundays.rules)
+
+        // Changing again on a day the current week was already extended to cover must not move that day,
+        // and going back to the change that extended it drops the newer one
+        var wednesdays = sundays
+        wednesdays.rules = try sundays.rules(applying: [.weekStartDay(4)], now: day(3))
+        XCTAssertEqual(wednesdays.rules.weekStarts, [WeekStart(from: "2026-12-30", weekday: 4)])
+        XCTAssertEqual(wednesdays.week(containing: day(7)), "2026-12-20")
+        for target in 1...7 {
+            var changed = wednesdays
+            changed.rules = try wednesdays.rules(applying: [.weekStartDay(target)], now: day(7))
+            try check(wednesdays, changed, today: 7, target: target)
+            XCTAssertEqual(try changed.rules(applying: [.weekStartDay(4)], now: day(7)), wednesdays.rules)
+        }
+    }
+
+    func testHouseRulesAreAdminOnlyMergeEditsAndReadOlderData() async throws {
+        let backend = LocalBackend(uid: "admin")
+        _ = try await backend.createHousehold(displayName: "Dad", name: "Omera", currency: "USD", timeZone: "UTC")
+        backend.addMember(uid: "mom", displayName: "Mom", role: "admin")
+        backend.addMember(uid: "kid1", displayName: "Omar")
+
+        backend.switchUser(uid: "kid1")
+        do {
+            _ = try await backend.updateHouseholdRules([.maxPhotosPerSide(4)])
+            XCTFail("Expected a member changing house rules to fail")
+        } catch {}
+
+        // Each admin only sends what they changed, so neither undoes the other
+        backend.switchUser(uid: "admin")
+        _ = try await backend.updateHouseholdRules([.maxPhotosPerSide(3), .lateSubmissionDays(1)])
+        backend.switchUser(uid: "mom")
+        let merged = try await backend.updateHouseholdRules([.lateSubmissionDays(nil), .requireRejectionComment(true)]).household.rules
+        XCTAssertEqual(merged.maxPhotosPerSide, 3)
+        XCTAssertNil(merged.lateSubmissionDays)
+        XCTAssertTrue(merged.requireRejectionComment)
+
+        for bad: HouseholdRuleChange in [.maxPhotosPerSide(0), .maxPhotosPerSide(5), .photoGapWarningHours(-1), .lateSubmissionDays(-1), .largeRewardMultiplier(1), .weekStartDay(8)] {
+            do {
+                _ = try await backend.updateHouseholdRules([bad])
+                XCTFail("Expected \(bad) to be refused")
+            } catch {}
+        }
+        let current = try await backend.refresh().household
+        XCTAssertEqual(current.rules, merged)
+
+        // Saved rules survive a round trip; data from before house rules existed, or that can't be read, uses the defaults
+        XCTAssertEqual(HouseholdRules(json: try merged.json()), merged)
+        XCTAssertEqual(HouseholdRules(json: nil), HouseholdRules())
+        XCTAssertEqual(HouseholdRules(json: "not json"), HouseholdRules())
+        XCTAssertEqual(HouseholdRules(json: #"{"maxPhotosPerSide":1}"#).photoGapWarningHours, 3)
+        var cached = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(current)) as? [String: Any])
+        cached.removeValue(forKey: "rules")
+        let decoded = try JSONDecoder().decode(Household.self, from: JSONSerialization.data(withJSONObject: cached))
+        XCTAssertEqual(decoded.rules, HouseholdRules())
+        XCTAssertEqual(decoded.instanceKey, current.instanceKey)
+    }
+
+    func testResendingDifferentPhotosForASentChoreNeverCreatesASecondSubmission() async throws {
+        let now = try Date("2026-12-23T18:00:00Z", strategy: .iso8601)
+        let backend = LocalBackend(uid: "admin")
+        backend.nowProvider = { now }
+        _ = try await backend.createHousehold(displayName: "Dad", name: "Omera", currency: "USD", timeZone: "UTC")
+        backend.addMember(uid: "kid1", displayName: "Omar")
+        _ = try await backend.saveChore(choreId: "c1", isNew: true, title: "Dishes", amountMinor: 500, details: nil, dailyLimit: nil, dailyLimitScope: .perMember)
+        backend.switchUser(uid: "kid1")
+
+        func send(before: UIColor) async throws -> [Submission] {
+            try await backend.submit(
+                submissionId: "s1", choreId: "c1",
+                beforeCapturedAt: now.addingTimeInterval(-600), afterCapturedAt: now,
+                expectedMinor: 500, before: makeJPEG(color: before), after: makeJPEG(color: .systemGreen)
+            ).submissions
+        }
+
+        let first = try await send(before: .systemRed)
+        let retried = try await send(before: .systemRed)
+        XCTAssertEqual(retried, first)
+        do {
+            _ = try await send(before: .systemBlue)
+            XCTFail("Expected different photos under a sent ID to be refused")
+        } catch AppError.alreadySubmitted {}
+
+        _ = try await backend.withdrawSubmission(submissionId: "s1", revision: 0)
+        let replaced = try await send(before: .systemBlue)
+        XCTAssertEqual(replaced.count, 1)
+    }
+
+    func testLostRepliesNeverUnlockOrStrandASentChore() async throws {
+        let before = makeJPEG(color: .systemRed), after = makeJPEG(color: .systemGreen)
+        let now = try Date("2026-12-23T18:00:00Z", strategy: .iso8601)
+
+        // Being offline proves nothing about an earlier attempt, so the form must not treat it as "never saved"
+        do {
+            _ = try await CloudKitBackend().submitMulti(submissionId: "s1", choreId: "c1", expectedMinor: 500, before: [], after: [])
+            XCTFail("Expected sending without an iCloud connection to fail")
+        } catch let error as AppError {
+            XCTAssertFalse(error.isValidation)
+        }
+
+        // The chore reached iCloud but its draft was never cleared: the next sync clears it, and only it
+        let kid = "kid-\(UUID().uuidString)"
+        defer { SubmissionDraftStore.shared.clearAll(uid: kid) }
+        let backend = LocalBackend(uid: "admin")
+        backend.nowProvider = { now }
+        _ = try await backend.createHousehold(displayName: "Dad", name: "Omera", currency: "USD", timeZone: "UTC")
+        backend.addMember(uid: kid, displayName: "Omar")
+        for chore in ["sent", "changed", "unsent"] {
+            _ = try await backend.saveChore(choreId: chore, isNew: true, title: chore, amountMinor: 500, details: nil, dailyLimit: nil, dailyLimitScope: .perMember)
+        }
+        backend.switchUser(uid: kid)
+        for chore in ["sent", "changed", "unsent"] {
+            if chore != "unsent" {
+                _ = try await backend.submitMulti(
+                    submissionId: "id-\(chore)", choreId: chore, expectedMinor: 500,
+                    before: [StagedProofPhoto(id: "b-\(chore)", side: .before, capturedAt: now.addingTimeInterval(-600), data: before)],
+                    after: [StagedProofPhoto(id: "a-\(chore)", side: .after, capturedAt: now, data: after)]
+                )
+            }
+            let draft = SavedSubmissionDraft(
+                choreId: chore, submissionId: "id-\(chore)", completedAt: now, attemptedAmount: 500,
+                hasBefore: true, hasAfter: true, beforeCapturedAt: nil, afterCapturedAt: nil
+            )
+            let beforeID = chore == "changed" ? "b-new" : "b-\(chore)"
+            SubmissionDraftStore.shared.saveMulti(
+                uid: kid, draft: draft,
+                before: [(SavedDraftPhoto(id: beforeID, capturedAt: now, uploaded: true), before)],
+                after: [(SavedDraftPhoto(id: "a-\(chore)", capturedAt: now, uploaded: true), after)]
+            )
+        }
+        let store = await MainActor.run { ChoresStore(backend: backend) }
+        await store.reloadSession()
+        let remaining = await MainActor.run { store.draftChoreIDs }
+        XCTAssertEqual(remaining, ["changed", "unsent"])
+    }
+
+    func testHouseRulesAreEnforcedWhenSubmittingReviewingAndPaying() async throws {
+        let shots = [UIColor.systemRed, .systemOrange, .systemYellow, .systemGreen, .systemBlue, .systemPurple].map { makeJPEG(color: $0) }
+        let now = try Date("2026-12-23T18:00:00Z", strategy: .iso8601)   // Wednesday
+        let backend = LocalBackend(uid: "admin")
+        backend.nowProvider = { now.addingTimeInterval(-10 * 86400) }
+        _ = try await backend.createHousehold(displayName: "Dad", name: "Omera", currency: "USD", timeZone: "UTC")
+        backend.addMember(uid: "kid1", displayName: "Omar")
+        _ = try await backend.saveChore(choreId: "c1", isNew: true, title: "Dishes", amountMinor: 500, details: nil, dailyLimit: nil, dailyLimitScope: .perMember)
+        backend.nowProvider = { now }
+
+        func rule(_ change: HouseholdRuleChange) async throws {
+            backend.switchUser(uid: "admin")
+            _ = try await backend.updateHouseholdRules([change])
+            backend.switchUser(uid: "kid1")
+        }
+        func submit(_ id: String, photosPerSide: Int = 1, gap: TimeInterval = 600, at finished: Date) async throws -> Submission? {
+            func staged(_ side: PhotoSide, _ data: ArraySlice<Data>, _ time: Date) -> [StagedProofPhoto] {
+                data.enumerated().map { StagedProofPhoto(id: "\(id)-\(side.rawValue)-\($0)", side: side, capturedAt: time, data: $1) }
+            }
+            return try await backend.submitMulti(
+                submissionId: id, choreId: "c1", expectedMinor: 500,
+                before: staged(.before, shots[0..<photosPerSide], finished.addingTimeInterval(-gap)),
+                after: staged(.after, shots[3..<(3 + photosPerSide)], finished)
+            ).submissions.first { $0.id == id }
+        }
+        func assertRefused(_ message: String, _ work: () async throws -> Submission?) async {
+            do { _ = try await work(); XCTFail("Expected refusal: \(message)") } catch {}
+        }
+
+        // A 5-hour gap is only a warning
+        backend.switchUser(uid: "kid1")
+        let longGap = try await submit("long-gap", gap: 5 * 3600, at: now)
+        XCTAssertEqual(longGap?.durationSeconds, 5 * 3600)
+
+        // Photos per side
+        try await rule(.maxPhotosPerSide(1))
+        await assertRefused("two photos with a limit of one") { try await submit("two", photosPerSide: 2, at: now) }
+        try await rule(.maxPhotosPerSide(3))
+        let three = try await submit("three", photosPerSide: 3, at: now)
+        XCTAssertEqual(three?.beforePhotoIds.count, 3)
+
+        // Late submissions
+        let twoDaysAgo = now.addingTimeInterval(-2 * 86400)
+        try await rule(.lateSubmissionDays(1))
+        await assertRefused("two days late with a limit of one") { try await submit("late", at: twoDaysAgo) }
+        _ = try await submit("yesterday", at: now.addingTimeInterval(-86400))
+        let limited = try await backend.refresh().household
+        XCTAssertEqual(limited.recentOpenDays(endingAt: now).map(limited.dayKey(for:)), ["2026-12-23", "2026-12-22"])
+        try await rule(.lateSubmissionDays(nil))
+        _ = try await submit("late", at: twoDaysAgo)
+
+        // Rejecting needs a comment, approving doesn't
+        try await rule(.requireRejectionComment(true))
+        backend.switchUser(uid: "admin")
+        await assertRefused("rejecting without a comment") {
+            try await backend.review(submissionId: "late", status: .rejected, revision: 0, rejectionReason: "  ").submissions.first
+        }
+        _ = try await backend.review(submissionId: "late", status: .rejected, revision: 0, rejectionReason: "Too blurry")
+        for id in ["long-gap", "three", "yesterday"] {
+            _ = try await backend.review(submissionId: id, status: .approved, revision: 0, rejectionReason: nil)
+        }
+
+        // Large rewards are double-checked only above the multiplier
+        let rules = limited.rules
+        XCTAssertFalse(rules.isLargeReward(1500, usualMinor: 500))
+        XCTAssertTrue(rules.isLargeReward(1501, usualMinor: 500))
+
+        // Weeks move to Saturday on Dec 26: the shortened week closes a day early, and paying it leaves the new week open
+        try await rule(.weekStartDay(7))
+        let saturday = try Date("2026-12-26T09:00:00Z", strategy: .iso8601)
+        backend.nowProvider = { saturday }
+        let first = try await submit("new-week", at: saturday)
+        XCTAssertEqual(first?.week, "2026-12-26")
+        backend.switchUser(uid: "admin")
+        let paid = try await backend.oneStepPay(uid: "kid1", week: "2026-12-20", expectedMinor: 1500)
+        XCTAssertNotNil(paid.payouts.first { $0.week == "2026-12-20" }?.paidAt)
+        backend.switchUser(uid: "kid1")
+        await assertRefused("a day in the paid week") { try await submit("paid-week", at: twoDaysAgo) }
+        _ = try await submit("new-week-2", at: saturday)
     }
 
     func testAllFourAppThemesHaveDistinctMetadataAndIconMappings() {
@@ -635,5 +898,1052 @@ final class HouseholdTests: XCTestCase {
             _ = try await backend.removeDeduction(deductionId: "d1")
             XCTFail("Expected removing deduction on paid week to fail")
         } catch {}
+    }
+
+    func testInstaPayAndTeldaPayoutParsingAndSecurity() throws {
+        // Multi-line share sheet text from InstaPay mobile app
+        let rawShare = """
+        https://ipn.eg/S/Omar.Ali/instapay/2DcFGv
+        Click the link to send money to
+        omar.ali@instapay
+        Powered by InstaPay
+        """
+        let instaLink = try PayoutInputParser.parse(method: .instapay, rawDestination: rawShare)
+        XCTAssertEqual(instaLink.destination, "https://ipn.eg/S/Omar.Ali/instapay/2DcFGv")
+        XCTAssertEqual(instaLink.label, "omar.ali@instapay")
+
+        // Plain IPA fallback
+        let instaIPA = try PayoutInputParser.parse(method: .instapay, rawDestination: "  Alice@InstaPay ")
+        XCTAssertEqual(instaIPA.destination, "alice@instapay")
+        XCTAssertNil(instaIPA.label)
+
+        // Phishing / insecure / conflicting URLs rejected
+        XCTAssertThrowsError(try PayoutInputParser.parse(method: .instapay, rawDestination: "http://ipn.eg/S/alice/instapay/2DcFGv"))
+        XCTAssertThrowsError(try PayoutInputParser.parse(method: .instapay, rawDestination: "https://ipn.eg.evil.com/S/alice/instapay/2DcFGv"))
+        XCTAssertThrowsError(try PayoutInputParser.parse(method: .instapay, rawDestination: "https://ipn.eg@evil.com/S/alice/instapay/2DcFGv"))
+        XCTAssertThrowsError(try PayoutInputParser.parse(method: .instapay, rawDestination: "https://ipn.eg:8443/S/alice/instapay/2DcFGv"))
+        XCTAssertThrowsError(try PayoutInputParser.parse(method: .instapay, rawDestination: "https://evil.com/pay"))
+        XCTAssertThrowsError(try PayoutInputParser.parse(method: .instapay, rawDestination: "https://ipn.eg/S/alice/instapay/2DcFGv\nbob@instapay"))
+
+        // Explicit default HTTPS port :443 normalizes cleanly
+        let instaPort443 = try PayoutInputParser.parse(method: .instapay, rawDestination: "https://ipn.eg:443/S/alice/instapay/2DcFGv")
+        XCTAssertEqual(instaPort443.destination, "https://ipn.eg/S/alice/instapay/2DcFGv")
+        XCTAssertEqual(instaPort443.label, "alice@instapay")
+
+        // Telda Universal Links, trailing-period handle preservation, @handle, and Arabic-Indic Egyptian digits
+        let teldaLink = try PayoutInputParser.parse(method: .telda, rawDestination: "https://telda.me:443/omar_eg")
+        XCTAssertEqual(teldaLink.destination, "https://telda.me/omar_eg")
+        XCTAssertEqual(teldaLink.label, "@omar_eg")
+
+        let teldaTrailingDot = try PayoutInputParser.parse(method: .telda, rawDestination: "https://telda.me/omar.")
+        XCTAssertEqual(teldaTrailingDot.destination, "https://telda.me/omar.")
+        XCTAssertEqual(teldaTrailingDot.label, "@omar.")
+
+        let teldaShortLink = try PayoutInputParser.parse(method: .telda, rawDestination: "https://links.telda.app/abc123")
+        XCTAssertEqual(teldaShortLink.destination, "https://links.telda.app/abc123")
+
+        let teldaHandle = try PayoutInputParser.parse(method: .telda, rawDestination: "omar.eg")
+        XCTAssertEqual(teldaHandle.destination, "@omar.eg")
+
+        let teldaPhone = try PayoutInputParser.parse(method: .telda, rawDestination: "+20 101 234 5678")
+        XCTAssertEqual(teldaPhone.destination, "+201012345678")
+
+        let arabicIndicWallet = try PayoutInputParser.parse(method: .mobileWallet, rawDestination: "٠١٠١٢٣٤٥٦٧٨", rawLabel: "Vodafone Cash")
+        XCTAssertEqual(arabicIndicWallet.destination, "01012345678")
+        XCTAssertEqual(arabicIndicWallet.label, "Vodafone Cash")
+
+        let arabicIndicTelda = try PayoutInputParser.parse(method: .telda, rawDestination: "+٢٠ ١٠١ ٢٣٤ ٥٦٧٨")
+        XCTAssertEqual(arabicIndicTelda.destination, "+201012345678")
+        XCTAssertThrowsError(try PayoutInputParser.parse(method: .mobileWallet, rawDestination: "0101234567²"))
+
+        // Non-profile / reserved provider routes rejected
+        XCTAssertThrowsError(try PayoutInputParser.parse(method: .venmo, rawDestination: "https://venmo.com/about"))
+        XCTAssertThrowsError(try PayoutInputParser.parse(method: .venmo, rawDestination: "https://venmo.com/legal/us-user-agreement"))
+        XCTAssertThrowsError(try PayoutInputParser.parse(method: .cashApp, rawDestination: "https://cash.app/help"))
+        XCTAssertThrowsError(try PayoutInputParser.parse(method: .payPal, rawDestination: "https://paypal.me/signin"))
+        XCTAssertThrowsError(try PayoutInputParser.parse(method: .telda, rawDestination: "https://telda.me.evil.com/omar"))
+        XCTAssertThrowsError(try PayoutInputParser.parse(method: .customLink, rawDestination: "javascript:alert(1)"))
+        XCTAssertThrowsError(try PayoutInputParser.parse(method: .customLink, rawDestination: "http://revolut.me/omar"))
+    }
+
+    func testCurrencyAwareOrderingAndLaunchPlanGeneration() throws {
+        XCTAssertEqual(
+            PayoutMethodKind.primaryMethods(for: "EGP"),
+            [.instapay, .telda, .mobileWallet, .cash]
+        )
+        XCTAssertEqual(
+            PayoutMethodKind.primaryMethods(for: "USD"),
+            [.appleCash, .venmo, .cashApp, .payPal, .cash, .customLink]
+        )
+        XCTAssertEqual(
+            Set(PayoutMethodKind.ordered(for: "EGP")),
+            Set(PayoutMethodKind.allCases)
+        )
+
+        // Exact integer-math formatting across 0, 2, 3 decimal currencies
+        XCTAssertEqual(PayoutActionBuilder.exactDecimalAmount(minor: 15000, digits: 2), "150.00")
+        XCTAssertEqual(PayoutActionBuilder.clipboardAmount(minor: 15000, digits: 2), "150")
+        XCTAssertEqual(PayoutActionBuilder.clipboardAmount(minor: 15050, digits: 2), "150.50")
+        XCTAssertEqual(PayoutActionBuilder.exactDecimalAmount(minor: 2005, digits: 3), "2.005")
+        XCTAssertEqual(PayoutActionBuilder.exactDecimalAmount(minor: 500, digits: 0), "500")
+
+        let egyptHouse = Household(name: "Omera", currency: "EGP", digits: 2, timeZone: "Africa/Cairo", createdAt: .distantPast)
+        let instaPlan = PayoutActionBuilder.launchPlan(
+            config: MemberPayoutConfig(method: .instapay, destination: "https://ipn.eg/S/omar/instapay/2DcFGv", label: "omar@instapay"),
+            amountMinor: 15000,
+            household: egyptHouse,
+            weekKey: "2026-12-13",
+            memberName: "Omar"
+        )
+        XCTAssertEqual(instaPlan.launchURL?.absoluteString, "https://ipn.eg/S/omar/instapay/2DcFGv")
+        XCTAssertTrue(instaPlan.autoCopyAmountOnLaunch)
+        XCTAssertEqual(instaPlan.clipboardAmount, "150")
+
+        let teldaHandlePlan = PayoutActionBuilder.launchPlan(
+            config: MemberPayoutConfig(method: .telda, destination: "@omar", label: nil),
+            amountMinor: 7550,
+            household: egyptHouse,
+            weekKey: "2026-12-13",
+            memberName: "Omar"
+        )
+        XCTAssertEqual(teldaHandlePlan.launchURL?.absoluteString, "https://telda.me/")
+        XCTAssertEqual(teldaHandlePlan.clipboardAmount, "75.50")
+
+        let usHouse = Household(name: "Family", currency: "USD", digits: 2, timeZone: "America/Los_Angeles", createdAt: .distantPast)
+        let venmoPlan = PayoutActionBuilder.launchPlan(
+            config: MemberPayoutConfig(method: .venmo, destination: "alex_k", label: nil),
+            amountMinor: 1250,
+            household: usHouse,
+            weekKey: "2026-12-13",
+            memberName: "Alex"
+        )
+        let venmoURL = try XCTUnwrap(venmoPlan.launchURL)
+        XCTAssertEqual(venmoURL.host, "venmo.com")
+        XCTAssertEqual(venmoURL.path, "/alex_k")
+        XCTAssertTrue(venmoURL.absoluteString.contains("txn=pay"))
+        XCTAssertTrue(venmoURL.absoluteString.contains("amount=12.50"))
+
+        let cashAppPlan = PayoutActionBuilder.launchPlan(
+            config: MemberPayoutConfig(method: .cashApp, destination: "alexk", label: nil),
+            amountMinor: 1250,
+            household: usHouse,
+            weekKey: "2026-12-13",
+            memberName: "Alex"
+        )
+        XCTAssertEqual(cashAppPlan.launchURL?.absoluteString, "https://cash.app/$alexk/12.50")
+
+        let paypalPlan = PayoutActionBuilder.launchPlan(
+            config: MemberPayoutConfig(method: .payPal, destination: "alexk", label: nil),
+            amountMinor: 1250,
+            household: usHouse,
+            weekKey: "2026-12-13",
+            memberName: "Alex"
+        )
+        XCTAssertEqual(paypalPlan.launchURL?.absoluteString, "https://paypal.me/alexk/12.50USD")
+
+        let appleCashPlan = PayoutActionBuilder.launchPlan(
+            config: MemberPayoutConfig(method: .appleCash, destination: "+15551234567", label: nil),
+            amountMinor: 1250,
+            household: usHouse,
+            weekKey: "2026-12-13",
+            memberName: "Alex"
+        )
+        XCTAssertTrue(appleCashPlan.usesMessagesCompose)
+        XCTAssertEqual(appleCashPlan.messageRecipient, "+15551234567")
+        XCTAssertTrue(appleCashPlan.messageBody?.contains("OzO Chores") == true)
+
+        // Currency mismatch fails closed (e.g., EGP household cannot prefill USD Venmo; USD cannot launch EGP InstaPay)
+        let mismatchVenmo = PayoutActionBuilder.launchPlan(
+            config: MemberPayoutConfig(method: .venmo, destination: "alex_k", label: nil),
+            amountMinor: 15000,
+            household: egyptHouse,
+            weekKey: "2026-12-13",
+            memberName: "Alex"
+        )
+        XCTAssertNil(mismatchVenmo.launchURL)
+        XCTAssertNotNil(mismatchVenmo.blockingWarning)
+
+        let mismatchInstaPay = PayoutActionBuilder.launchPlan(
+            config: MemberPayoutConfig(method: .instapay, destination: "https://ipn.eg/S/omar/instapay/2DcFGv", label: "omar@instapay"),
+            amountMinor: 1500,
+            household: usHouse,
+            weekKey: "2026-12-13",
+            memberName: "Omar"
+        )
+        XCTAssertNil(mismatchInstaPay.launchURL)
+        XCTAssertNotNil(mismatchInstaPay.blockingWarning)
+
+        // Tampered synced CloudKit destinations fail closed at launch time
+        let tamperedCustom = PayoutActionBuilder.launchPlan(
+            config: MemberPayoutConfig(method: .customLink, destination: "javascript:alert(1)", label: "Bank"),
+            amountMinor: 1500,
+            household: usHouse,
+            weekKey: "2026-12-13",
+            memberName: "Alex"
+        )
+        XCTAssertNil(tamperedCustom.launchURL)
+        XCTAssertNotNil(tamperedCustom.blockingWarning)
+        XCTAssertTrue(tamperedCustom.copyItems.isEmpty)
+
+        let tamperedInstaPay = PayoutActionBuilder.launchPlan(
+            config: MemberPayoutConfig(method: .instapay, destination: "https://ipn.eg/bad/route", label: nil),
+            amountMinor: 15000,
+            household: egyptHouse,
+            weekKey: "2026-12-13",
+            memberName: "Omar"
+        )
+        XCTAssertNil(tamperedInstaPay.launchURL)
+        XCTAssertNotNil(tamperedInstaPay.blockingWarning)
+
+        // Long valid InstaPay (35+ char handle -> 44+ char derived IPA label) and Telda (40 char handle -> 41 char label) succeed end-to-end
+        let longInstaHandle = String(repeating: "a", count: 35)
+        let parsedLongInsta = try PayoutInputParser.parse(
+            method: .instapay,
+            rawDestination: "https://ipn.eg/S/\(longInstaHandle)/instapay/AbC123"
+        )
+        let longInstaPlan = PayoutActionBuilder.launchPlan(
+            config: MemberPayoutConfig(method: .instapay, destination: parsedLongInsta.destination, label: parsedLongInsta.label),
+            amountMinor: 15000,
+            household: egyptHouse,
+            weekKey: "2026-12-13",
+            memberName: "Omar"
+        )
+        XCTAssertNil(longInstaPlan.blockingWarning)
+        XCTAssertEqual(longInstaPlan.launchURL?.absoluteString, "https://ipn.eg/S/\(longInstaHandle)/instapay/AbC123")
+
+        let longTeldaHandle = String(repeating: "b", count: 40)
+        let parsedLongTelda = try PayoutInputParser.parse(
+            method: .telda,
+            rawDestination: "https://telda.me/\(longTeldaHandle)"
+        )
+        let longTeldaPlan = PayoutActionBuilder.launchPlan(
+            config: MemberPayoutConfig(method: .telda, destination: parsedLongTelda.destination, label: parsedLongTelda.label),
+            amountMinor: 15000,
+            household: egyptHouse,
+            weekKey: "2026-12-13",
+            memberName: "Omar"
+        )
+        XCTAssertNil(longTeldaPlan.blockingWarning)
+        XCTAssertEqual(longTeldaPlan.launchURL?.absoluteString, "https://telda.me/\(longTeldaHandle)")
+    }
+
+    func testPayoutMethodAuthorizationPersistenceAndBackwardsCompatibleDecoding() async throws {
+        let before = makeJPEG(color: .systemOrange)
+        let after = makeJPEG(color: .systemBlue)
+        let backend = LocalBackend(uid: "admin")
+        let week1Day = try Date("2026-04-06T12:00:00Z", strategy: .iso8601)
+        let week2Day = try Date("2026-04-14T12:00:00Z", strategy: .iso8601)
+        backend.nowProvider = { week1Day }
+
+        _ = try await backend.createHousehold(displayName: "Admin", name: "Omera", currency: "EGP", timeZone: "Africa/Cairo")
+        backend.addMember(uid: "kid1", displayName: "Omar")
+        backend.addMember(uid: "kid2", displayName: "Ziad")
+        _ = try await backend.saveChore(
+            choreId: "c1", isNew: true, title: "Tidy Room", amountMinor: 10000,
+            details: nil, dailyLimit: nil, dailyLimitScope: .perMember
+        )
+
+        // Member can update their own payout method
+        backend.switchUser(uid: "kid1")
+        let selfUpdated = try await backend.updateMemberPayout(
+            memberId: "kid1",
+            method: .instapay,
+            destination: "https://ipn.eg/S/omar/instapay/ABC999\nomar@instapay",
+            label: nil
+        )
+        let omar = try XCTUnwrap(selfUpdated.members.first { $0.id == "kid1" })
+        XCTAssertEqual(omar.payoutMethod, .instapay)
+        XCTAssertEqual(omar.payoutDestination, "https://ipn.eg/S/omar/instapay/ABC999")
+        XCTAssertEqual(omar.payoutLabel, "omar@instapay")
+
+        // Stale optimistic snapshot is rejected with payoutConflict instead of silently overwriting
+        backend.switchUser(uid: "admin")
+        do {
+            _ = try await backend.updateMemberPayout(
+                memberId: "kid1",
+                method: .cash,
+                destination: nil,
+                label: nil,
+                expectedPrevious: MemberPayoutSnapshot(method: nil, destination: nil, label: nil)
+            )
+            XCTFail("Expected stale expectedPrevious payout update to fail with conflict")
+        } catch let error as AppError {
+            XCTAssertTrue(error.isPayoutConflict)
+        }
+
+        // Member cannot update a sibling's payout method
+        backend.switchUser(uid: "kid1")
+        do {
+            _ = try await backend.updateMemberPayout(
+                memberId: "kid2",
+                method: .telda,
+                destination: "@ziad",
+                label: nil
+            )
+            XCTFail("Expected member updating sibling payout method to fail")
+        } catch {}
+
+        // Admin can update any member's payout method and changing role preserves payout profile
+        backend.switchUser(uid: "admin")
+        _ = try await backend.updateMemberPayout(memberId: "kid2", method: .telda, destination: "@ziad", label: nil)
+        let promoted = try await backend.updateMemberRole(memberId: "kid2", isAdmin: true)
+        XCTAssertEqual(promoted.members.first { $0.id == "kid2" }?.payoutMethod, .telda)
+        XCTAssertEqual(promoted.members.first { $0.id == "kid2" }?.payoutDestination, "@ziad")
+
+        // Submit, approve, lock, and pay with recorded paymentMethod
+        backend.nowProvider = { week2Day }
+        backend.switchUser(uid: "kid1")
+        _ = try await backend.submit(
+            submissionId: "s-pay", choreId: "c1",
+            beforeCapturedAt: week1Day.addingTimeInterval(-600), afterCapturedAt: week1Day,
+            expectedMinor: 10000, before: before, after: after
+        )
+
+        backend.switchUser(uid: "admin")
+        let approved = try await backend.review(submissionId: "s-pay", status: .approved, revision: 0, rejectionReason: nil)
+        let weekKey = try XCTUnwrap(approved.submissions.first?.week)
+
+        let prepared = try await backend.preparePayout(uid: "kid1", week: weekKey, expectedMinor: 10000)
+        let payoutId = try XCTUnwrap(prepared.payouts.first?.payoutId)
+        let paid = try await backend.pay(
+            uid: "kid1",
+            week: weekKey,
+            expectedMinor: 10000,
+            payoutId: payoutId,
+            paymentMethod: .instapay
+        )
+        let paidWeek = try XCTUnwrap(
+            RewardLedger.weeks(submissions: paid.submissions, payouts: paid.payouts, deductions: paid.deductions).first
+        )
+        XCTAssertEqual(paidWeek.paidMethod, .instapay)
+
+        // Member notification includes recorded payment method
+        let kidPrev = HouseholdSnapshot(
+            uid: "kid1", household: approved.household, member: omar,
+            isOwner: false, members: approved.members, chores: approved.chores,
+            submissions: approved.submissions, payouts: approved.payouts, deductions: []
+        )
+        let kidPaid = HouseholdSnapshot(
+            uid: "kid1", household: paid.household, member: omar,
+            isOwner: false, members: paid.members, chores: paid.chores,
+            submissions: paid.submissions, payouts: paid.payouts, deductions: []
+        )
+        let paidEvents = HouseholdChangeDetector.detect(previous: kidPrev, current: kidPaid)
+        XCTAssertTrue(paidEvents.contains { $0.body.contains("via InstaPay") })
+
+        // Backwards & forward compatibility for legacy/future cached JSON
+        let legacyMemberJSON = Data(#"{"id":"m1","displayName":"Legacy","role":"member","active":true}"#.utf8)
+        let legacyMember = try JSONDecoder().decode(Member.self, from: legacyMemberJSON)
+        XCTAssertNil(legacyMember.payoutMethod)
+
+        let futureMemberJSON = Data(#"{"id":"m2","displayName":"Future","role":"member","active":true,"payoutMethod":"futureRail2030","payoutDestination":"xyz"}"#.utf8)
+        let futureMember = try JSONDecoder().decode(Member.self, from: futureMemberJSON)
+        XCTAssertNil(futureMember.payoutMethod)
+        XCTAssertEqual(futureMember.payoutDestination, "xyz")
+
+        let futurePayoutJSON = Data(#"{"id":"2026-04-05_m1","uid":"m1","week":"2026-04-05","state":"paid","paymentMethod":"unknownRail"}"#.utf8)
+        let futurePayout = try JSONDecoder().decode(RewardPayout.self, from: futurePayoutJSON)
+        XCTAssertNil(futurePayout.paymentMethod)
+    }
+
+    func testAdHocRewardsPositiveNegativeIdempotencyReversalAuthorizationAndNotifications() async throws {
+        let backend = LocalBackend(uid: "admin")
+        let week1Day = try Date("2026-05-04T12:00:00Z", strategy: .iso8601)
+        let week2Day = try Date("2026-05-12T12:00:00Z", strategy: .iso8601)
+        backend.nowProvider = { week1Day }
+
+        _ = try await backend.createHousehold(displayName: "Dad", name: "Omera", currency: "USD", timeZone: "UTC")
+        backend.addMember(uid: "mom", displayName: "Mom", role: "admin")
+        backend.addMember(uid: "kid1", displayName: "Omar")
+        backend.addMember(uid: "kid2", displayName: "Ziad")
+
+        let household = try await backend.refresh().household
+        XCTAssertEqual(try household.signedMinorUnits("5.50", locale: Locale(identifier: "en_US")), 550)
+        XCTAssertEqual(try household.signedMinorUnits("-3.25", locale: Locale(identifier: "en_US")), -325)
+        XCTAssertEqual(try household.signedMinorUnits("\u{2212}3.25", locale: Locale(identifier: "en_US")), -325)
+        XCTAssertThrowsError(try household.signedMinorUnits("", locale: Locale(identifier: "en_US")))
+        XCTAssertThrowsError(try household.signedMinorUnits("0", locale: Locale(identifier: "en_US")))
+        XCTAssertThrowsError(try household.signedMinorUnits("-0", locale: Locale(identifier: "en_US")))
+        XCTAssertThrowsError(try household.signedMinorUnits("+-5", locale: Locale(identifier: "en_US")))
+        XCTAssertThrowsError(try household.signedMinorUnits("--5", locale: Locale(identifier: "en_US")))
+
+        // Admin cannot give ad-hoc reward to self or another admin
+        do {
+            _ = try await backend.addAdHocReward(rewardId: "bad-self", uid: "admin", reason: "Bonus", amountMinor: 500, occurredAt: week1Day)
+            XCTFail("Expected self ad-hoc reward to fail")
+        } catch {}
+        do {
+            _ = try await backend.addAdHocReward(rewardId: "bad-coadmin", uid: "mom", reason: "Bonus", amountMinor: 500, occurredAt: week1Day)
+            XCTFail("Expected co-admin ad-hoc reward to fail")
+        } catch {}
+
+        // Removed member cannot receive ad-hoc reward
+        _ = try await backend.removeMember(memberId: "kid2")
+        do {
+            _ = try await backend.addAdHocReward(rewardId: "bad-removed", uid: "kid2", reason: "Bonus", amountMinor: 500, occurredAt: week1Day)
+            XCTFail("Expected inactive member ad-hoc reward to fail")
+        } catch {}
+
+        // Zero amount refused
+        do {
+            _ = try await backend.addAdHocReward(rewardId: "bad-zero", uid: "kid1", reason: "Zero", amountMinor: 0, occurredAt: week1Day)
+            XCTFail("Expected zero ad-hoc reward to fail")
+        } catch {}
+
+        // Member with zero submissions gets immediate balance from ad-hoc bonus; duplicate rewardId is idempotent
+        let baseline = try await backend.refresh()
+        let first = try await backend.addAdHocReward(rewardId: "bonus-1", uid: "kid1", reason: "Helped carry groceries", amountMinor: 1000, occurredAt: week1Day)
+        let dup = try await backend.addAdHocReward(rewardId: "bonus-1", uid: "kid1", reason: "Helped carry groceries", amountMinor: 1000, occurredAt: week1Day)
+        XCTAssertEqual(dup.adHocRewards.count, 1)
+        let weekAfterFirst = try XCTUnwrap(
+            RewardLedger.weeks(submissions: dup.submissions, payouts: dup.payouts, deductions: dup.deductions, adHocRewards: dup.adHocRewards).first
+        )
+        XCTAssertEqual(weekAfterFirst.approvedMinor, 1000)
+        XCTAssertEqual(weekAfterFirst.adHocMinor, 1000)
+
+        // Second admin simultaneously adds a negative adjustment -> both persist cleanly
+        backend.switchUser(uid: "mom")
+        let withNeg = try await backend.addAdHocReward(rewardId: "adj-1", uid: "kid1", reason: "Correction", amountMinor: -250, occurredAt: week1Day)
+        XCTAssertEqual(withNeg.adHocRewards.count, 2)
+        let weekAfterNeg = try XCTUnwrap(
+            RewardLedger.weeks(submissions: withNeg.submissions, payouts: withNeg.payouts, deductions: withNeg.deductions, adHocRewards: withNeg.adHocRewards).first
+        )
+        XCTAssertEqual(weekAfterNeg.approvedMinor, 750)
+        XCTAssertEqual(weekAfterNeg.adHocMinor, 750)
+
+        // Member notification fired via existing change detector
+        let omar = try XCTUnwrap(first.members.first { $0.id == "kid1" })
+        let kidPrev = HouseholdSnapshot(
+            uid: "kid1", household: baseline.household, member: omar, isOwner: false,
+            members: baseline.members, chores: baseline.chores, submissions: [], payouts: [], deductions: [], adHocRewards: []
+        )
+        let kidAfterBonus = HouseholdSnapshot(
+            uid: "kid1", household: first.household, member: omar, isOwner: false,
+            members: first.members, chores: first.chores, submissions: [], payouts: [], deductions: [], adHocRewards: first.adHocRewards
+        )
+        let grantEvents = HouseholdChangeDetector.detect(previous: kidPrev, current: kidAfterBonus)
+        XCTAssertTrue(grantEvents.contains { $0.title.contains("Bonus reward:") && $0.body.contains("Helped carry groceries") })
+
+        // Reversing keeps the record with reversal metadata instead of deleting it, and notifies member
+        backend.switchUser(uid: "admin")
+        let reversed = try await backend.reverseAdHocReward(rewardId: "adj-1", reason: "Wrong amount")
+        XCTAssertEqual(reversed.adHocRewards.count, 2)
+        let reversedRecord = try XCTUnwrap(reversed.adHocRewards.first { $0.id == "adj-1" })
+        XCTAssertTrue(reversedRecord.isReversed)
+        XCTAssertEqual(reversedRecord.reversedByUid, "admin")
+        XCTAssertEqual(reversedRecord.reversalReason, "Wrong amount")
+        let weekAfterReverse = try XCTUnwrap(
+            RewardLedger.weeks(submissions: reversed.submissions, payouts: reversed.payouts, deductions: reversed.deductions, adHocRewards: reversed.adHocRewards).first
+        )
+        XCTAssertEqual(weekAfterReverse.approvedMinor, 1000)
+
+        let kidBeforeRev = HouseholdSnapshot(
+            uid: "kid1", household: withNeg.household, member: omar, isOwner: false,
+            members: withNeg.members, chores: withNeg.chores, submissions: [], payouts: [], deductions: [], adHocRewards: withNeg.adHocRewards
+        )
+        let kidAfterRev = HouseholdSnapshot(
+            uid: "kid1", household: reversed.household, member: omar, isOwner: false,
+            members: reversed.members, chores: reversed.chores, submissions: [], payouts: [], deductions: [], adHocRewards: reversed.adHocRewards
+        )
+        let revEvents = HouseholdChangeDetector.detect(previous: kidBeforeRev, current: kidAfterRev)
+        XCTAssertTrue(revEvents.contains { $0.title.contains("Reward reversed:") && $0.body.contains("Wrong amount") })
+
+        // Paying the closed week includes ad-hoc rewards and blocks further additions or reversals
+        backend.nowProvider = { week2Day }
+        _ = try await backend.oneStepPay(uid: "kid1", week: weekAfterReverse.week, expectedMinor: 1000)
+        do {
+            _ = try await backend.reverseAdHocReward(rewardId: "bonus-1", reason: "Too late")
+            XCTFail("Expected reversing ad-hoc reward on paid week to fail")
+        } catch {}
+    }
+
+    func testMultiPhotoPerSideValidationPerPhotoUploadRetryDraftPersistenceAndProofSets() async throws {
+        let maxPerSide = HouseholdRules().maxPhotosPerSide
+        XCTAssertEqual(maxPerSide, 2)
+        let b1 = makeJPEG(color: .systemRed)
+        let b2 = makeJPEG(color: .systemOrange)
+        let b3 = makeJPEG(color: .systemYellow)
+        let a1 = makeJPEG(color: .systemGreen)
+        let a2 = makeJPEG(color: .systemBlue)
+
+        // Cap enforcement and duplicate detection
+        XCTAssertNoThrow(try DomainValidation.validateProofSets(before: [b1, b2], after: [a1, a2], maxPerSide: maxPerSide))
+        XCTAssertThrowsError(try DomainValidation.validateProofSets(before: [], after: [a1], maxPerSide: maxPerSide))
+        XCTAssertThrowsError(try DomainValidation.validateProofSets(before: [b1, b2, b3], after: [a1], maxPerSide: maxPerSide))
+        XCTAssertThrowsError(try DomainValidation.validateProofSets(before: [b1, b1], after: [a1], maxPerSide: maxPerSide))
+        XCTAssertThrowsError(try DomainValidation.validateProofSets(before: [b1], after: [b1], maxPerSide: maxPerSide))
+
+        let backend = LocalBackend(uid: "admin")
+        let t0 = try Date("2026-06-02T10:00:00Z", strategy: .iso8601)
+        let t1 = t0.addingTimeInterval(120)
+        let t2 = t0.addingTimeInterval(900)
+        let t3 = t0.addingTimeInterval(1200)
+        backend.nowProvider = { t3.addingTimeInterval(60) }
+
+        _ = try await backend.createHousehold(displayName: "Admin", name: "Omera", currency: "USD", timeZone: "UTC")
+        backend.addMember(uid: "kid1", displayName: "Omar")
+        _ = try await backend.saveChore(
+            choreId: "c-multi", isNew: true, title: "Clean Room", amountMinor: 600,
+            details: nil, dailyLimit: 1, dailyLimitScope: .perMember
+        )
+
+        // Simulate one photo failing independently without blocking others, then succeeding on retry
+        backend.switchUser(uid: "kid1")
+        var failOnce = true
+        backend.uploadPhotoInterceptor = { photoId in
+            if photoId == "p-b2" && failOnce {
+                failOnce = false
+                throw AppError.message("Simulated network drop")
+            }
+        }
+        try await backend.uploadProofPhoto(submissionId: "sub-m1", photoId: "p-b1", side: .before, capturedAt: t0, data: b1)
+        do {
+            try await backend.uploadProofPhoto(submissionId: "sub-m1", photoId: "p-b2", side: .before, capturedAt: t1, data: b2)
+            XCTFail("Expected simulated upload failure on p-b2")
+        } catch {}
+        try await backend.uploadProofPhoto(submissionId: "sub-m1", photoId: "p-a1", side: .after, capturedAt: t2, data: a1)
+        try await backend.uploadProofPhoto(submissionId: "sub-m1", photoId: "p-a2", side: .after, capturedAt: t3, data: a2)
+        // Retry failed photo succeeds
+        try await backend.uploadProofPhoto(submissionId: "sub-m1", photoId: "p-b2", side: .before, capturedAt: t1, data: b2)
+
+        let snap = try await backend.submitMulti(
+            submissionId: "sub-m1",
+            choreId: "c-multi",
+            expectedMinor: 600,
+            before: [
+                StagedProofPhoto(id: "p-b1", side: .before, capturedAt: t0, data: b1),
+                StagedProofPhoto(id: "p-b2", side: .before, capturedAt: t1, data: b2),
+            ],
+            after: [
+                StagedProofPhoto(id: "p-a1", side: .after, capturedAt: t2, data: a1),
+                StagedProofPhoto(id: "p-a2", side: .after, capturedAt: t3, data: a2),
+            ]
+        )
+        let savedSub = try XCTUnwrap(snap.submissions.first { $0.id == "sub-m1" })
+        XCTAssertEqual(savedSub.beforePhotoIds, ["p-b1", "p-b2"])
+        XCTAssertEqual(savedSub.afterPhotoIds, ["p-a1", "p-a2"])
+        XCTAssertEqual(savedSub.beforeCapturedAt, t0)
+        XCTAssertEqual(savedSub.afterCapturedAt, t3)
+
+        // Admin retrieves all photos grouped by side
+        backend.switchUser(uid: "admin")
+        let sets = try await backend.proofSets(submissionId: "sub-m1")
+        XCTAssertEqual(sets.before, [b1, b2])
+        XCTAssertEqual(sets.after, [a1, a2])
+
+        // Multi-photo draft persistence across screen exit / app restart
+        let testUID = "draft-test-\(UUID().uuidString)"
+        let draftMeta = SavedSubmissionDraft(
+            choreId: "c-multi",
+            submissionId: "sub-draft",
+            completedAt: t3,
+            attemptedAmount: nil,
+            hasBefore: true,
+            hasAfter: true,
+            beforeCapturedAt: t0,
+            afterCapturedAt: t3
+        )
+        SubmissionDraftStore.shared.saveMulti(
+            uid: testUID,
+            draft: draftMeta,
+            before: [
+                (SavedDraftPhoto(id: "d-b1", capturedAt: t0, uploaded: true), b1),
+                (SavedDraftPhoto(id: "d-b2", capturedAt: t1, uploaded: false), b2),
+            ],
+            after: [(SavedDraftPhoto(id: "d-a1", capturedAt: t2, uploaded: false), a1)]
+        )
+        let loadedDraft = try XCTUnwrap(SubmissionDraftStore.shared.loadMulti(uid: testUID, choreId: "c-multi"))
+        XCTAssertEqual(loadedDraft.before.count, 2)
+        XCTAssertTrue(loadedDraft.before[0].0.uploaded)
+        XCTAssertFalse(loadedDraft.before[1].0.uploaded)
+        XCTAssertEqual(loadedDraft.after.count, 1)
+        SubmissionDraftStore.shared.clearAll(uid: testUID)
+    }
+
+    func testAdminCommentOnApproveAndRejectWhitespaceHandlingHistoryAndResubmission() async throws {
+        let before = makeJPEG(color: .systemIndigo)
+        let after = makeJPEG(color: .systemMint)
+        let backend = LocalBackend(uid: "admin")
+        let t0 = try Date("2026-06-10T10:00:00Z", strategy: .iso8601)
+        let t1 = t0.addingTimeInterval(900)
+        backend.nowProvider = { t1.addingTimeInterval(60) }
+
+        _ = try await backend.createHousehold(displayName: "Dad", name: "Omera", currency: "USD", timeZone: "UTC")
+        backend.addMember(uid: "kid1", displayName: "Omar")
+        _ = try await backend.saveChore(
+            choreId: "c1", isNew: true, title: "Wash Dishes", amountMinor: 500,
+            details: nil, dailyLimit: 2, dailyLimitScope: .perMember
+        )
+
+        // Submit and approve with whitespace-only comment -> stored as nil
+        backend.switchUser(uid: "kid1")
+        _ = try await backend.submit(
+            submissionId: "sub-ws", choreId: "c1",
+            beforeCapturedAt: t0, afterCapturedAt: t1,
+            expectedMinor: 500, before: before, after: after
+        )
+        backend.switchUser(uid: "admin")
+        let wsApproved = try await backend.review(submissionId: "sub-ws", status: .approved, revision: 0, rejectionReason: "   \n  ")
+        let wsSub = try XCTUnwrap(wsApproved.submissions.first { $0.id == "sub-ws" })
+        XCTAssertNil(wsSub.adminComment)
+        XCTAssertNil(wsSub.displayComment)
+
+        // Submit second chore, approve with comment, verify notification carries comment and rejectionReason is nil
+        backend.switchUser(uid: "kid1")
+        let beforeSnap = try await backend.submit(
+            submissionId: "sub-c", choreId: "c1",
+            beforeCapturedAt: t0, afterCapturedAt: t1,
+            expectedMinor: 500, before: before, after: after
+        )
+        backend.switchUser(uid: "admin")
+        let approved = try await backend.review(submissionId: "sub-c", status: .approved, revision: 0, rejectionReason: "Great job wiping the counter!")
+        let approvedSub = try XCTUnwrap(approved.submissions.first { $0.id == "sub-c" })
+        XCTAssertEqual(approvedSub.adminComment, "Great job wiping the counter!")
+        XCTAssertNil(approvedSub.rejectionReason)
+        XCTAssertEqual(approvedSub.reviewHistory.count, 1)
+
+        let omar = try XCTUnwrap(approved.members.first { $0.id == "kid1" })
+        let kidPrev = HouseholdSnapshot(
+            uid: "kid1", household: beforeSnap.household, member: omar, isOwner: false,
+            members: beforeSnap.members, chores: beforeSnap.chores, submissions: beforeSnap.submissions, payouts: []
+        )
+        let kidApproved = HouseholdSnapshot(
+            uid: "kid1", household: approved.household, member: omar, isOwner: false,
+            members: approved.members, chores: approved.chores, submissions: approved.submissions, payouts: []
+        )
+        let events = HouseholdChangeDetector.detect(previous: kidPrev, current: kidApproved)
+        XCTAssertTrue(events.contains { $0.title.contains("Chore approved!") && $0.body.contains("Great job wiping the counter!") })
+
+        // Reversing approval with a second comment preserves both comments in reviewHistory
+        let reversed = try await backend.review(submissionId: "sub-c", status: .rejected, revision: approvedSub.revision, rejectionReason: "Actually missed the pan in the oven")
+        let reversedSub = try XCTUnwrap(reversed.submissions.first { $0.id == "sub-c" })
+        XCTAssertEqual(reversedSub.reviewHistory.count, 2)
+        XCTAssertEqual(reversedSub.reviewHistory[0].status, .approved)
+        XCTAssertEqual(reversedSub.reviewHistory[0].comment, "Great job wiping the counter!")
+        XCTAssertEqual(reversedSub.reviewHistory[1].status, .rejected)
+        XCTAssertEqual(reversedSub.reviewHistory[1].comment, "Actually missed the pan in the oven")
+
+        // Resubmission starts clean with no leaked comments
+        backend.switchUser(uid: "kid1")
+        let resubSnap = try await backend.submit(
+            submissionId: "sub-resub", choreId: "c1",
+            beforeCapturedAt: t0, afterCapturedAt: t1,
+            expectedMinor: 500, before: before, after: after
+        )
+        let resub = try XCTUnwrap(resubSnap.submissions.first { $0.id == "sub-resub" })
+        XCTAssertNil(resub.displayComment)
+        XCTAssertTrue(resub.reviewHistory.isEmpty)
+    }
+
+    func testReviewTimeRewardOverrideZeroPostApprovalAuditAndRejectionSafety() async throws {
+        let before = makeJPEG(color: .systemTeal)
+        let after = makeJPEG(color: .systemPink)
+        let backend = LocalBackend(uid: "admin")
+        let t0 = try Date("2026-06-15T10:00:00Z", strategy: .iso8601)
+        let t1 = t0.addingTimeInterval(900)
+        backend.nowProvider = { t1.addingTimeInterval(60) }
+
+        _ = try await backend.createHousehold(displayName: "Dad", name: "Omera", currency: "USD", timeZone: "UTC")
+        backend.addMember(uid: "kid1", displayName: "Omar")
+        _ = try await backend.saveChore(
+            choreId: "c1", isNew: true, title: "Clean Kitchen", amountMinor: 500,
+            details: nil, dailyLimit: 5, dailyLimitScope: .perMember
+        )
+        let household = try await backend.refresh().household
+
+        // nonNegativeMinorUnits allows 0, rejects negative & garbage
+        XCTAssertEqual(try household.nonNegativeMinorUnits("0", locale: Locale(identifier: "en_US")), 0)
+        XCTAssertEqual(try household.nonNegativeMinorUnits("7.50", locale: Locale(identifier: "en_US")), 750)
+        XCTAssertThrowsError(try household.nonNegativeMinorUnits("-1", locale: Locale(identifier: "en_US")))
+        XCTAssertThrowsError(try household.nonNegativeMinorUnits("abc", locale: Locale(identifier: "en_US")))
+
+        // Submit three chores
+        backend.switchUser(uid: "kid1")
+        _ = try await backend.submit(submissionId: "s-up", choreId: "c1", beforeCapturedAt: t0, afterCapturedAt: t1, expectedMinor: 500, before: before, after: after)
+        _ = try await backend.submit(submissionId: "s-zero", choreId: "c1", beforeCapturedAt: t0, afterCapturedAt: t1, expectedMinor: 500, before: before, after: after)
+        _ = try await backend.submit(submissionId: "s-rej", choreId: "c1", beforeCapturedAt: t0, afterCapturedAt: t1, expectedMinor: 500, before: before, after: after)
+
+        backend.switchUser(uid: "admin")
+        // Negative override refused
+        do {
+            _ = try await backend.review(submissionId: "s-up", status: .approved, revision: 0, rejectionReason: nil, grantedAmountMinor: -100)
+            XCTFail("Expected negative reward override to fail")
+        } catch {}
+
+        // Approve higher override (800 instead of 500) -> chore catalog stays 500
+        let upSnap = try await backend.review(submissionId: "s-up", status: .approved, revision: 0, rejectionReason: "Spotless!", grantedAmountMinor: 800)
+        let upSub = try XCTUnwrap(upSnap.submissions.first { $0.id == "s-up" })
+        XCTAssertEqual(upSub.amountMinor, 800)
+        XCTAssertEqual(upSub.originalAmountMinor, 500)
+        XCTAssertTrue(upSub.wasRewardOverridden)
+        XCTAssertEqual(upSnap.chores.first?.amountMinor, 500)
+
+        // Post-approval edit with stale revision fails; with current revision records audit log of both amounts
+        do {
+            _ = try await backend.review(submissionId: "s-up", status: .approved, revision: 0, rejectionReason: nil, grantedAmountMinor: 650)
+            XCTFail("Expected stale revision post-approval edit to fail")
+        } catch {}
+        let editedSnap = try await backend.review(submissionId: "s-up", status: .approved, revision: upSub.revision, rejectionReason: "Adjusted to fair amount", grantedAmountMinor: 650)
+        let editedSub = try XCTUnwrap(editedSnap.submissions.first { $0.id == "s-up" })
+        XCTAssertEqual(editedSub.amountMinor, 650)
+        XCTAssertEqual(editedSub.originalAmountMinor, 500)
+        XCTAssertEqual(editedSub.reviewHistory.count, 2)
+        XCTAssertEqual(editedSub.reviewHistory[0].grantedAmountMinor, 800)
+        XCTAssertEqual(editedSub.reviewHistory[1].grantedAmountMinor, 650)
+
+        // Approve with 0 reward
+        let zeroSnap = try await backend.review(submissionId: "s-zero", status: .approved, revision: 0, rejectionReason: "Partial effort", grantedAmountMinor: 0)
+        let zeroSub = try XCTUnwrap(zeroSnap.submissions.first { $0.id == "s-zero" })
+        XCTAssertEqual(zeroSub.amountMinor, 0)
+        XCTAssertEqual(zeroSub.originalAmountMinor, 500)
+
+        // Rejected submission ignores override and never moves totals
+        let rejSnap = try await backend.review(submissionId: "s-rej", status: .rejected, revision: 0, rejectionReason: "Redo", grantedAmountMinor: 9999)
+        let rejSub = try XCTUnwrap(rejSnap.submissions.first { $0.id == "s-rej" })
+        XCTAssertEqual(rejSub.amountMinor, 500)
+        XCTAssertNil(rejSub.originalAmountMinor)
+
+        // Ledger total uses granted amounts only (650 + 0 = 650)
+        let week = try XCTUnwrap(RewardLedger.weeks(submissions: rejSnap.submissions, payouts: rejSnap.payouts).first)
+        XCTAssertEqual(week.approvedMinor, 650)
+
+        // Editing chore's catalog reward later never rewrites granted amounts
+        let updatedChoreSnap = try await backend.saveChore(
+            choreId: "c1", isNew: false, title: "Clean Kitchen", amountMinor: 1200,
+            details: nil, dailyLimit: 5, dailyLimitScope: .perMember
+        )
+        XCTAssertEqual(updatedChoreSnap.submissions.first { $0.id == "s-up" }?.amountMinor, 650)
+    }
+
+    func testMultipleOnceADaySubmissionsForDifferentTaskDaysOnSameDayAndSubmittedAtTracking() async throws {
+        let before = makeJPEG(color: .systemRed)
+        let after = makeJPEG(color: .systemGreen)
+        let backend = LocalBackend(uid: "admin")
+        let createdAt = try Date("2026-07-01T08:00:00Z", strategy: .iso8601)
+        let day1 = try Date("2026-07-01T15:00:00Z", strategy: .iso8601)
+        let day2 = try Date("2026-07-02T15:00:00Z", strategy: .iso8601)
+        let day3 = try Date("2026-07-03T18:00:00Z", strategy: .iso8601)
+        let futureDay = try Date("2026-07-04T15:00:00Z", strategy: .iso8601)
+        backend.nowProvider = { createdAt }
+
+        _ = try await backend.createHousehold(displayName: "Admin", name: "Omera", currency: "USD", timeZone: "UTC")
+        backend.addMember(uid: "kid1", displayName: "Omar")
+        _ = try await backend.saveChore(
+            choreId: "daily-bed", isNew: true, title: "Make Bed", amountMinor: 300,
+            details: nil, dailyLimit: 1, dailyLimitScope: .perMember
+        )
+
+        // On day3, member submits BOTH day3 AND missed day2 (two once-a-day submissions on the same calendar day)
+        backend.nowProvider = { day3 }
+        backend.switchUser(uid: "kid1")
+        _ = try await backend.submit(
+            submissionId: "bed-day3", choreId: "daily-bed",
+            beforeCapturedAt: day3.addingTimeInterval(-600), afterCapturedAt: day3,
+            expectedMinor: 300, before: before, after: after
+        )
+        let snapAfterDay2 = try await backend.submit(
+            submissionId: "bed-day2", choreId: "daily-bed",
+            beforeCapturedAt: day2.addingTimeInterval(-600), afterCapturedAt: day2,
+            expectedMinor: 300, before: before, after: after
+        )
+        let day2Sub = try XCTUnwrap(snapAfterDay2.submissions.first { $0.id == "bed-day2" })
+        XCTAssertEqual(snapAfterDay2.household.dayKey(for: day2Sub.completedAt), "2026-07-02")
+        XCTAssertEqual(day2Sub.submittedAt.map { snapAfterDay2.household.dayKey(for: $0) }, "2026-07-03")
+
+        // Same task + same task day (day2 again) is still refused
+        do {
+            _ = try await backend.submit(
+                submissionId: "bed-day2-dup", choreId: "daily-bed",
+                beforeCapturedAt: day2.addingTimeInterval(-500), afterCapturedAt: day2.addingTimeInterval(60),
+                expectedMinor: 300, before: before, after: after
+            )
+            XCTFail("Expected duplicate same-chore same-day submission to fail")
+        } catch {}
+
+        // Future day is refused
+        do {
+            _ = try await backend.submit(
+                submissionId: "bed-future", choreId: "daily-bed",
+                beforeCapturedAt: futureDay.addingTimeInterval(-600), afterCapturedAt: futureDay,
+                expectedMinor: 300, before: before, after: after
+            )
+            XCTFail("Expected future-day submission to fail")
+        } catch {}
+
+        // Rejecting day2 allows resubmitting for day2
+        backend.switchUser(uid: "admin")
+        _ = try await backend.review(submissionId: "bed-day2", status: .rejected, revision: 0, rejectionReason: "Blurry")
+        backend.switchUser(uid: "kid1")
+        _ = try await backend.submit(
+            submissionId: "bed-day2-resub", choreId: "daily-bed",
+            beforeCapturedAt: day2.addingTimeInterval(-600), afterCapturedAt: day2,
+            expectedMinor: 300, before: before, after: after
+        )
+
+        // recentOpenDays lists only days >= earliestCompletionDate (day3, day2, day1) and respects ChoresStore openRecentDays
+        let store = await MainActor.run { ChoresStore(backend: backend) }
+        await store.reloadSession()
+        let openDays = await MainActor.run {
+            store.openRecentDays(for: store.chores[0], endingAt: day3, household: snapAfterDay2.household)
+        }
+        // day3 and day2 are filled; day1 is still open
+        XCTAssertEqual(openDays.map { snapAfterDay2.household.dayKey(for: $0) }, ["2026-07-01"])
+        _ = day1
+    }
+
+    func testShortTaskFlagBoundaryZeroNegativeMissingAndPerChoreOverrides() async throws {
+        XCTAssertEqual(DomainValidation.defaultShortTaskThresholdMinutes, 5)
+        let base = try Date("2026-07-10T10:00:00Z", strategy: .iso8601)
+
+        func makeSub(id: String, choreId: String = "c-default", before: Date?, after: Date?) -> Submission {
+            Submission(
+                id: id, uid: "kid1", choreId: choreId, title: "Tidy", amountMinor: 500,
+                status: .pending, completedAt: after ?? base, week: "2026-07-05",
+                revision: 0, fingerprint: "fp-\(id)", beforeCapturedAt: before, afterCapturedAt: after
+            )
+        }
+
+        // Strict < 5 min boundary: 0s and 299s flagged; exact 300s (5:00) NOT flagged
+        XCTAssertTrue(makeSub(id: "zero", before: base, after: base).isShortDuration(thresholdMinutes: 5))
+        XCTAssertTrue(makeSub(id: "299s", before: base, after: base.addingTimeInterval(299)).isShortDuration(thresholdMinutes: 5))
+        XCTAssertFalse(makeSub(id: "300s", before: base, after: base.addingTimeInterval(300)).isShortDuration(thresholdMinutes: 5))
+        XCTAssertFalse(makeSub(id: "600s", before: base, after: base.addingTimeInterval(600)).isShortDuration(thresholdMinutes: 5))
+
+        // Missing or corrupt negative duration is NOT flagged
+        XCTAssertFalse(makeSub(id: "missing", before: nil, after: nil).isShortDuration(thresholdMinutes: 5))
+        XCTAssertFalse(makeSub(id: "negative", before: base.addingTimeInterval(60), after: base).isShortDuration(thresholdMinutes: 5))
+        XCTAssertNil(makeSub(id: "negative2", before: base.addingTimeInterval(60), after: base).durationSeconds)
+
+        // Per-chore custom threshold & Off (0) override admin default in ChoresStore
+        let backend = LocalBackend(uid: "admin")
+        backend.nowProvider = { base }
+        _ = try await backend.createHousehold(displayName: "Admin", name: "Omera", currency: "USD", timeZone: "UTC")
+        _ = try await backend.saveChore(
+            choreId: "c-default", isNew: true, title: "Dishes", amountMinor: 500,
+            details: nil, dailyLimit: 1, dailyLimitScope: .perMember, shortTaskThresholdMinutes: nil
+        )
+        _ = try await backend.saveChore(
+            choreId: "c-10m", isNew: true, title: "Deep Clean", amountMinor: 1000,
+            details: nil, dailyLimit: 1, dailyLimitScope: .perMember, shortTaskThresholdMinutes: 10
+        )
+        _ = try await backend.saveChore(
+            choreId: "c-off", isNew: true, title: "Feed Pet", amountMinor: 200,
+            details: nil, dailyLimit: 1, dailyLimitScope: .perMember, shortTaskThresholdMinutes: 0
+        )
+
+        let savedDefault = ShortTaskThresholdSettings.adminDefaultMinutes
+        defer { ShortTaskThresholdSettings.adminDefaultMinutes = savedDefault }
+        ShortTaskThresholdSettings.adminDefaultMinutes = 5
+
+        let store = await MainActor.run { ChoresStore(backend: backend) }
+        await store.reloadSession()
+
+        let sevenMinDefault = makeSub(id: "s7d", choreId: "c-default", before: base, after: base.addingTimeInterval(420))
+        let sevenMinCustom10 = makeSub(id: "s7c", choreId: "c-10m", before: base, after: base.addingTimeInterval(420))
+        let oneMinOff = makeSub(id: "s1o", choreId: "c-off", before: base, after: base.addingTimeInterval(60))
+
+        await MainActor.run {
+            XCTAssertNil(store.shortTaskFlagText(for: sevenMinDefault))
+            XCTAssertEqual(store.shortTaskFlagText(for: sevenMinCustom10), "Quick · 7 min")
+            XCTAssertNil(store.shortTaskFlagText(for: oneMinOff))
+            // Reward is never lowered automatically
+            XCTAssertEqual(sevenMinCustom10.amountMinor, 500)
+        }
+    }
+
+    func testPass1ReviewFixesTimestampOrderPhotoIdBindingAdHocConflictOneStepPayAndCatchUpNotifications() async throws {
+        let b1 = makeJPEG(color: .systemRed)
+        let b2 = makeJPEG(color: .systemOrange)
+        let a1 = makeJPEG(color: .systemGreen)
+        let base = try Date("2026-08-03T10:00:00Z", strategy: .iso8601)
+        let household = Household(name: "Omera", currency: "USD", digits: 2, timeZone: "UTC", createdAt: base.addingTimeInterval(-86400))
+
+        // Issue 5: Before photo taken after an After photo is rejected
+        XCTAssertThrowsError(try DomainValidation.validateMultiPhotoTimestamps(
+            before: [base, base.addingTimeInterval(3600)],
+            after: [base.addingTimeInterval(60)],
+            household: household,
+            now: base.addingTimeInterval(7200)
+        ))
+
+        let backend = LocalBackend(uid: "admin")
+        backend.nowProvider = { base.addingTimeInterval(7200) }
+        _ = try await backend.createHousehold(displayName: "Dad", name: "Omera", currency: "USD", timeZone: "UTC")
+        backend.addMember(uid: "kid1", displayName: "Omar")
+        _ = try await backend.saveChore(choreId: "c1", isNew: true, title: "Dishes", amountMinor: 500, details: nil, dailyLimit: 3, dailyLimitScope: .perMember)
+
+        // Issue 3 & 6: Staged photo ID collision with different bytes/submission is rejected, and staged cleanup removes uncommitted photo
+        backend.switchUser(uid: "kid1")
+        try await backend.uploadProofPhoto(submissionId: "sub-x", photoId: "pid-1", side: .before, capturedAt: base, data: b1)
+        do {
+            try await backend.uploadProofPhoto(submissionId: "sub-x", photoId: "pid-1", side: .before, capturedAt: base, data: b2)
+            XCTFail("Expected mismatched photo bytes under same photoId to fail")
+        } catch {}
+        await backend.deleteStagedProofPhotos(photoIds: ["pid-1"], submissionId: "sub-x")
+        // After cleanup, re-uploading under pid-1 with new data works cleanly
+        try await backend.uploadProofPhoto(submissionId: "sub-y", photoId: "pid-1", side: .before, capturedAt: base, data: b2)
+
+        // Issue 10: Ad-hoc reward retry with changed payload under same ID is rejected
+        backend.switchUser(uid: "admin")
+        _ = try await backend.addAdHocReward(rewardId: "adhoc-id", uid: "kid1", reason: "Bonus", amountMinor: 500, occurredAt: base)
+        do {
+            _ = try await backend.addAdHocReward(rewardId: "adhoc-id", uid: "kid1", reason: "Bonus", amountMinor: 900, occurredAt: base)
+            XCTFail("Expected mismatched payload under reused adHoc rewardId to fail")
+        } catch {}
+
+        // Issue 7: oneStepPay refuses consuming an already-prepared lock
+        let nextWeek = base.addingTimeInterval(8 * 86400)
+        backend.nowProvider = { nextWeek }
+        let prepared = try await backend.preparePayout(uid: "kid1", week: household.week(containing: base), expectedMinor: 500)
+        XCTAssertNotNil(prepared.payouts.first?.payoutId)
+        do {
+            _ = try await backend.oneStepPay(uid: "kid1", week: household.week(containing: base), expectedMinor: 500)
+            XCTFail("Expected oneStepPay on already-locked week to fail")
+        } catch {}
+
+        // Issue 12: Offline catch-up seeing a brand-new already-reversed ad-hoc reward emits reversal notice (not standalone grant)
+        let reversedReward = AdHocReward(
+            id: "rev-catchup", uid: "kid1", reason: "Mistake", amountMinor: -1000,
+            occurredAt: base, week: household.week(containing: base), createdByUid: "admin",
+            reversedAt: base.addingTimeInterval(120), reversedByUid: "admin", reversalReason: "Entered twice"
+        )
+        let omar = Member(id: "kid1", displayName: "Omar", role: "member")
+        let snapPrev = HouseholdSnapshot(uid: "kid1", household: household, member: omar, isOwner: false, members: [omar], chores: [], submissions: [], payouts: [], deductions: [], adHocRewards: [])
+        let snapCurr = HouseholdSnapshot(uid: "kid1", household: household, member: omar, isOwner: false, members: [omar], chores: [], submissions: [], payouts: [], deductions: [], adHocRewards: [reversedReward])
+        let catchUpEvents = HouseholdChangeDetector.detect(previous: snapPrev, current: snapCurr)
+        XCTAssertEqual(catchUpEvents.count, 1)
+        XCTAssertTrue(catchUpEvents[0].title.contains("reversed"))
+
+        // Offsetting bonus (+500) + deduction (-500) keeps bonusMinor, totalDeductedMinor, and hasRecordedActivity visible
+        let offsettingWeeks = RewardLedger.weeks(
+            submissions: [],
+            payouts: [],
+            deductions: [],
+            adHocRewards: [
+                AdHocReward(id: "off-plus", uid: "kid1", reason: "Bonus", amountMinor: 500, occurredAt: base, week: "2026-08-02", createdByUid: "admin"),
+                AdHocReward(id: "off-minus", uid: "kid1", reason: "Penalty", amountMinor: -500, occurredAt: base, week: "2026-08-02", createdByUid: "admin"),
+            ]
+        )
+        let offsetting = try XCTUnwrap(offsettingWeeks.first)
+        XCTAssertEqual(offsetting.approvedMinor, 0)
+        XCTAssertEqual(offsetting.bonusMinor, 500)
+        XCTAssertEqual(offsetting.totalDeductedMinor, 500)
+        XCTAssertTrue(offsetting.hasRecordedActivity)
+
+        // Week with only a reversed adjustment still sets hasRecordedActivity so it remains visible in history
+        let reversedOnlyWeeks = RewardLedger.weeks(submissions: [], payouts: [], deductions: [], adHocRewards: [reversedReward])
+        let revOnly = try XCTUnwrap(reversedOnlyWeeks.first)
+        XCTAssertEqual(revOnly.approvedMinor, 0)
+        XCTAssertTrue(revOnly.hasRecordedActivity)
+        _ = a1
+    }
+
+    func testNotificationRoutesRoundTripLegacyIdentifierParsingAndInbox() async throws {
+        // Distinct CloudKit households sharing the fixed zone name still produce distinct instanceKeys
+        let h1 = Household(
+            id: "OzOChoresHousehold",
+            name: "First",
+            currency: "USD",
+            digits: 2,
+            timeZone: "UTC",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+            adminUid: "owner-1"
+        )
+        let h2 = Household(
+            id: "OzOChoresHousehold",
+            name: "Recreated",
+            currency: "USD",
+            digits: 2,
+            timeZone: "UTC",
+            createdAt: Date(timeIntervalSince1970: 1_700_001_000),
+            adminUid: "owner-1"
+        )
+        XCTAssertNotEqual(h1.instanceKey, h2.instanceKey)
+
+        let routes: [AppNotificationRoute] = [
+            .submission(id: "sub-uuid-1234"),
+            .rewardWeek(memberUID: "kid_1", weekKey: "2026-12-20"),
+            .chore(id: "chore-abc-99"),
+            .settings,
+            .home,
+            .rewards,
+            .chores,
+        ]
+        for route in routes {
+            let info = route.userInfo(householdKey: h1.instanceKey, recipientUid: "kid_1")
+            let parsed = try XCTUnwrap(AppNotificationRoute.parse(userInfo: info, identifier: "ignored"))
+            XCTAssertEqual(parsed.route, route)
+            XCTAssertEqual(parsed.householdKey, h1.instanceKey)
+            XCTAssertEqual(parsed.recipientUid, "kid_1")
+        }
+
+        // Legacy notification identifiers without userInfo fall back safely to top-level tabs
+        // (never extracting arbitrary cross-household IDs or failing on hyphenated UUIDs)
+        XCTAssertEqual(
+            AppNotificationRoute.parse(userInfo: [:], identifier: "admin-sub-new-abc-def-123")?.route,
+            .home
+        )
+        XCTAssertEqual(
+            AppNotificationRoute.parse(userInfo: [:], identifier: "member-sub-rejected-abc-def-123-2")?.route,
+            .home
+        )
+        XCTAssertEqual(
+            AppNotificationRoute.parse(userInfo: [:], identifier: "member-paid-2026-12-13_kid_1")?.route,
+            .rewards
+        )
+        XCTAssertEqual(
+            AppNotificationRoute.parse(userInfo: [:], identifier: "member-adhoc-new-bonus-1")?.route,
+            .rewards
+        )
+        XCTAssertEqual(
+            AppNotificationRoute.parse(userInfo: [:], identifier: "admin-member-join-kid1")?.route,
+            .settings
+        )
+        XCTAssertEqual(
+            AppNotificationRoute.parse(userInfo: [:], identifier: "member-chore-updated-c-123-500")?.route,
+            .chores
+        )
+        XCTAssertEqual(
+            AppNotificationRoute.parse(userInfo: [:], identifier: "overflow-deadbeef")?.route,
+            .home
+        )
+        XCTAssertNil(AppNotificationRoute.parse(userInfo: [:], identifier: "unknown-third-party-id"))
+
+        // Change detector populates exact routes, household instanceKey, and recipientUid for every category
+        let household = Household(id: "OzOChoresHousehold", name: "Omera", currency: "USD", digits: 2, timeZone: "UTC", createdAt: Date(timeIntervalSince1970: 1_700_000_000), adminUid: "owner")
+        let owner = Member(id: "owner", displayName: "Dad", role: "admin")
+        let kid = Member(id: "kid1", displayName: "Omar", role: "member")
+        let chore = Chore(id: "c-1", title: "Dishes", amountMinor: 500, active: true)
+        let pendingSub = Submission(id: "s-1", uid: "kid1", choreId: "c-1", title: "Dishes", amountMinor: 500, status: .pending, completedAt: .now, week: "2026-12-20", revision: 0, fingerprint: "fp1")
+        let bonus = AdHocReward(id: "b-1", uid: "kid1", reason: "Great help", amountMinor: 300, occurredAt: .now, week: "2026-12-20", createdByUid: "owner")
+
+        let adminBefore = HouseholdSnapshot(uid: "owner", household: household, member: owner, isOwner: true, members: [owner], chores: [chore], submissions: [], payouts: [])
+        let adminAfter = HouseholdSnapshot(uid: "owner", household: household, member: owner, isOwner: true, members: [owner, kid], chores: [chore], submissions: [pendingSub], payouts: [])
+        let adminEvents = HouseholdChangeDetector.detect(previous: adminBefore, current: adminAfter)
+        XCTAssertEqual(adminEvents.first(where: { $0.id == "admin-sub-new-s-1" })?.route, .submission(id: "s-1"))
+        XCTAssertEqual(adminEvents.first(where: { $0.id == "admin-member-join-kid1" })?.route, .settings)
+        XCTAssertEqual(adminEvents.first?.householdKey, household.instanceKey)
+        XCTAssertEqual(adminEvents.first?.recipientUid, "owner")
+
+        let kidBefore = HouseholdSnapshot(uid: "kid1", household: household, member: kid, isOwner: false, members: [owner, kid], chores: [], submissions: [], payouts: [])
+        let kidAfter = HouseholdSnapshot(uid: "kid1", household: household, member: kid, isOwner: false, members: [owner, kid], chores: [chore], submissions: [], payouts: [], deductions: [], adHocRewards: [bonus])
+        let kidEvents = HouseholdChangeDetector.detect(previous: kidBefore, current: kidAfter)
+        XCTAssertEqual(kidEvents.first(where: { $0.id == "member-adhoc-new-b-1" })?.route, .rewardWeek(memberUID: "kid1", weekKey: "2026-12-20"))
+        XCTAssertEqual(kidEvents.first(where: { $0.id == "member-chore-new-c-1" })?.route, .chore(id: "c-1"))
+        XCTAssertEqual(kidEvents.first?.recipientUid, "kid1")
+
+        // Inbox delivers unique tokens even for repeated identical routes and consumes once
+        await MainActor.run {
+            let inbox = NotificationRouteInbox()
+            inbox.receive(route: .submission(id: "s-1"), householdKey: household.instanceKey, recipientUid: "owner")
+            let first = inbox.consume()
+            XCTAssertEqual(first?.route, .submission(id: "s-1"))
+            XCTAssertEqual(first?.householdKey, household.instanceKey)
+            XCTAssertEqual(first?.recipientUid, "owner")
+            XCTAssertNil(inbox.consume())
+            inbox.receive(route: .submission(id: "s-1"), householdKey: household.instanceKey, recipientUid: "owner")
+            let second = inbox.consume()
+            XCTAssertNotEqual(first?.token, second?.token)
+        }
     }
 }

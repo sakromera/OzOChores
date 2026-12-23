@@ -9,7 +9,7 @@
 None. OzOChores operates with no developer servers, no advertising SDKs, and no third-party analytics or crash telemetry.
 
 ## 2. Apple iCloud (CloudKit) Storage
-All household data—including household name, member display names, chore definitions, Before & After proof photos, reward balances, deductions, and payout records—is stored exclusively in your private and shared **Apple iCloud (CloudKit)** container and cached locally on your device for offline access. This data is governed by Apple’s Privacy Policy and is never accessible to the developer.
+All household data—including household name, member display names, optional payout links or handles, chore definitions, Before & After proof photos, reward balances, deductions, and payout records—is stored exclusively in your private and shared **Apple iCloud (CloudKit)** container and cached locally on your device for offline access. This data is governed by Apple’s Privacy Policy and is never accessible to the developer. OzOChores never processes financial transactions; when an admin opens an external payment app (such as InstaPay, Telda, Apple Cash via Messages, Venmo, Cash App, or PayPal), the transfer happens directly in that app.
 
 ## 3. Permissions Used
 - **Camera:** Used solely to capture Before and After photos of completed chores. Capture timestamps are read locally on-device to validate completion timing, and other photo metadata is stripped before upload to iCloud.

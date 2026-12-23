@@ -701,8 +701,8 @@ struct AdminInviteSheet: View {
                                 .interpolation(.none)
                                 .resizable()
                                 .scaledToFit()
-                                .frame(width: 190, height: 190)
-                                .padding(12)
+                                .frame(width: 164, height: 164)
+                                .padding(10)
                                 .background(.white, in: RoundedRectangle(cornerRadius: 16))
                                 .accessibilityLabel("Household invitation QR code")
                             Text("Point the other iPhone’s Camera app at this code to join \(household.name).")
@@ -731,6 +731,7 @@ struct AdminInviteSheet: View {
             }
             .themedListBackground(themeManager.theme)
             .navigationTitle("Invite family member")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
@@ -745,6 +746,8 @@ struct AdminInviteSheet: View {
                 Task { await store.refresh() }
             }
         }
+        .presentationDragIndicator(.visible)
+        .environment(\.insideMainTabBar, false)
     }
 }
 

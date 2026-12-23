@@ -12,11 +12,22 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
     private var household: Household?
     private var members: [String: Member] = [:]
     private var chores: [String: Chore] = [:]
+    private struct StagedPhotoRecord {
+        let uid: String
+        let submissionId: String
+        let side: PhotoSide
+        let sha256: String
+        let data: Data
+    }
+
     private var submissions: [String: Submission] = [:]
-    private var photos: [String: (Data, Data)] = [:]
+    private var photos: [String: ([Data], [Data])] = [:]
+    private var stagedPhotos: [String: StagedPhotoRecord] = [:]
     private var payouts: [String: RewardPayout] = [:]
     private var deductions: [String: RewardDeduction] = [:]
+    private var adHocRewards: [String: AdHocReward] = [:]
     var nowProvider: () -> Date = { Date() }
+    var uploadPhotoInterceptor: ((String) throws -> Void)?
 
     init(uid: String = "local-admin") {
         self.uid = uid
@@ -93,7 +104,15 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
                 throw AppError.validation("The household owner cannot leave. Delete the household instead.")
             }
             if let existing = members[uid] {
-                members[uid] = Member(id: existing.id, displayName: existing.displayName, role: existing.role, active: false)
+                members[uid] = Member(
+                    id: existing.id,
+                    displayName: existing.displayName,
+                    role: existing.role,
+                    active: false,
+                    payoutMethod: existing.payoutMethod,
+                    payoutDestination: existing.payoutDestination,
+                    payoutLabel: existing.payoutLabel
+                )
             }
         }
     }
@@ -109,8 +128,10 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
             chores.removeAll()
             submissions.removeAll()
             photos.removeAll()
+            stagedPhotos.removeAll()
             payouts.removeAll()
             deductions.removeAll()
+            adHocRewards.removeAll()
         }
     }
 
@@ -140,13 +161,19 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
         amountMinor: Int,
         details: String?,
         dailyLimit: Int?,
-        dailyLimitScope: DailyLimitScope
+        dailyLimitScope: DailyLimitScope,
+        shortTaskThresholdMinutes: Int? = nil
     ) async throws -> HouseholdSnapshot {
         let cleanTitle = try DomainValidation.text(title, label: "Chore name")
         let cleanDetails = try DomainValidation.optionalText(details, label: "Instructions", max: 200)
         if let dailyLimit {
             guard (1...20).contains(dailyLimit) else {
                 throw AppError.validation("Daily limit must be between 1 and 20.")
+            }
+        }
+        if let shortTaskThresholdMinutes {
+            guard (0...60).contains(shortTaskThresholdMinutes) else {
+                throw AppError.validation("Short-task flag threshold must be between 0 and 60 minutes.")
             }
         }
         guard (1...DomainValidation.maxChoreMinor).contains(amountMinor) else {
@@ -163,7 +190,8 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
                     active: active,
                     details: cleanDetails,
                     dailyLimit: dailyLimit,
-                    dailyLimitScope: dailyLimitScope
+                    dailyLimitScope: dailyLimitScope,
+                    shortTaskThresholdMinutes: shortTaskThresholdMinutes
                 )
             } else {
                 guard let existing = chores[choreId] else {
@@ -176,7 +204,8 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
                     active: existing.active,
                     details: cleanDetails,
                     dailyLimit: dailyLimit,
-                    dailyLimitScope: dailyLimitScope
+                    dailyLimitScope: dailyLimitScope,
+                    shortTaskThresholdMinutes: shortTaskThresholdMinutes
                 )
             }
             return try snapshotLocked()
@@ -196,7 +225,8 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
                 active: false,
                 details: existing.details,
                 dailyLimit: existing.dailyLimit,
-                dailyLimitScope: existing.dailyLimitScope
+                dailyLimitScope: existing.dailyLimitScope,
+                shortTaskThresholdMinutes: existing.shortTaskThresholdMinutes
             )
             return try snapshotLocked()
         }
@@ -215,8 +245,19 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
                 active: true,
                 details: existing.details,
                 dailyLimit: existing.dailyLimit,
-                dailyLimitScope: existing.dailyLimitScope
+                dailyLimitScope: existing.dailyLimitScope,
+                shortTaskThresholdMinutes: existing.shortTaskThresholdMinutes
             )
+            return try snapshotLocked()
+        }
+    }
+
+    func updateHouseholdRules(_ changes: [HouseholdRuleChange]) async throws -> HouseholdSnapshot {
+        try lock.withLock {
+            try requireAdminLocked()
+            var updated = try requireHouseholdLocked()
+            updated.rules = try updated.rules(applying: changes, now: nowProvider())
+            household = updated
             return try snapshotLocked()
         }
     }
@@ -235,7 +276,47 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
                 id: existing.id,
                 displayName: existing.displayName,
                 role: isAdmin ? "admin" : "member",
-                active: true
+                active: true,
+                payoutMethod: existing.payoutMethod,
+                payoutDestination: existing.payoutDestination,
+                payoutLabel: existing.payoutLabel
+            )
+            return try snapshotLocked()
+        }
+    }
+
+    func updateMemberPayout(
+        memberId: String,
+        method: PayoutMethodKind?,
+        destination: String?,
+        label: String?,
+        expectedPrevious: MemberPayoutSnapshot? = nil
+    ) async throws -> HouseholdSnapshot {
+        let parsed: ParsedPayoutInput? = try method.map {
+            try PayoutInputParser.parse(method: $0, rawDestination: destination, rawLabel: label)
+        }
+        return try lock.withLock {
+            _ = try requireHouseholdLocked()
+            guard let caller = members[uid], caller.active else {
+                throw AppError.accessRevoked
+            }
+            guard caller.isAdmin || memberId == uid else {
+                throw AppError.validation("You can only update your own payout method.")
+            }
+            guard let existing = members[memberId] else {
+                throw AppError.validation("Member not found.")
+            }
+            if let expectedPrevious, existing.payoutSnapshot != expectedPrevious {
+                throw AppError.payoutConflict
+            }
+            members[memberId] = Member(
+                id: existing.id,
+                displayName: existing.displayName,
+                role: existing.role,
+                active: existing.active,
+                payoutMethod: parsed?.method,
+                payoutDestination: parsed?.destination,
+                payoutLabel: parsed?.label
             )
             return try snapshotLocked()
         }
@@ -255,9 +336,59 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
                 id: existing.id,
                 displayName: existing.displayName,
                 role: existing.role,
-                active: false
+                active: false,
+                payoutMethod: existing.payoutMethod,
+                payoutDestination: existing.payoutDestination,
+                payoutLabel: existing.payoutLabel
             )
             return try snapshotLocked()
+        }
+    }
+
+    func uploadProofPhoto(
+        submissionId: String,
+        photoId: String,
+        side: PhotoSide,
+        capturedAt: Date,
+        data: Data
+    ) async throws {
+        try DomainValidation.validateJPEG(data, label: side.title)
+        let digest = DomainValidation.sha256Hex(data)
+        try lock.withLock {
+            _ = try requireHouseholdLocked()
+            guard let member = members[uid], member.active, !member.isAdmin else {
+                throw AppError.validation("Family admins review chores and cannot submit chores for rewards.")
+            }
+            if let interceptor = uploadPhotoInterceptor {
+                try interceptor(photoId)
+            }
+            if let existing = stagedPhotos[photoId] {
+                guard existing.uid == uid,
+                      existing.submissionId == submissionId,
+                      existing.side == side,
+                      existing.sha256 == digest else {
+                    throw AppError.validation("This photo upload ID is already in use by a different photo.")
+                }
+                return
+            }
+            stagedPhotos[photoId] = StagedPhotoRecord(
+                uid: uid,
+                submissionId: submissionId,
+                side: side,
+                sha256: digest,
+                data: data
+            )
+        }
+    }
+
+    func deleteStagedProofPhotos(photoIds: [String], submissionId: String) async {
+        lock.withLock {
+            guard submissions[submissionId] == nil else { return }
+            for pid in photoIds {
+                if let existing = stagedPhotos[pid], existing.uid == uid, existing.submissionId == submissionId {
+                    stagedPhotos.removeValue(forKey: pid)
+                }
+            }
         }
     }
 
@@ -270,13 +401,31 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
         before: Data,
         after: Data
     ) async throws -> HouseholdSnapshot {
-        try DomainValidation.validateProofPair(before: before, after: after)
+        try await submitMulti(
+            submissionId: submissionId,
+            choreId: choreId,
+            expectedMinor: expectedMinor,
+            before: [StagedProofPhoto(id: "before-\(submissionId)-0", side: .before, capturedAt: beforeCapturedAt, data: before)],
+            after: [StagedProofPhoto(id: "after-\(submissionId)-0", side: .after, capturedAt: afterCapturedAt, data: after)]
+        )
+    }
+
+    func submitMulti(
+        submissionId: String,
+        choreId: String,
+        expectedMinor: Int,
+        before: [StagedProofPhoto],
+        after: [StagedProofPhoto]
+    ) async throws -> HouseholdSnapshot {
+        let beforeDataList = before.map(\.data)
+        let afterDataList = after.map(\.data)
+        let latestAfter = after.map(\.capturedAt).max() ?? Date()
         let fingerprint = DomainValidation.fingerprint(
             choreId: choreId,
-            completedAt: afterCapturedAt,
+            completedAt: latestAfter,
             expectedMinor: expectedMinor,
-            before: before,
-            after: after
+            before: beforeDataList,
+            after: afterDataList
         )
         return try lock.withLock {
             let household = try requireHouseholdLocked()
@@ -284,14 +433,20 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
                 throw AppError.validation("Family admins review chores and cannot submit chores for rewards.")
             }
             if let existing = submissions[submissionId] {
-                guard existing.uid == uid, existing.fingerprint == fingerprint else {
+                guard existing.uid == uid else {
                     throw AppError.validation("This submission ID is already in use.")
                 }
+                guard existing.fingerprint == fingerprint else { throw AppError.alreadySubmitted }
                 return try snapshotLocked()
             }
-            let (completedAt, week) = try DomainValidation.validatePhotoTimestamps(
-                before: beforeCapturedAt,
-                after: afterCapturedAt,
+            try DomainValidation.validateProofSets(
+                before: beforeDataList,
+                after: afterDataList,
+                maxPerSide: household.rules.maxPhotosPerSide
+            )
+            let (beforeCapturedAt, afterCapturedAt, completedAt, week) = try DomainValidation.validateMultiPhotoTimestamps(
+                before: before.map(\.capturedAt),
+                after: after.map(\.capturedAt),
                 household: household,
                 now: nowProvider()
             )
@@ -316,6 +471,29 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
                 }
             }
             try ensureUnlockedLocked(uid: uid, week: week)
+            let allItems = before + after
+            guard Set(allItems.map(\.id)).count == allItems.count else {
+                throw AppError.validation("Duplicate photo upload IDs detected in this submission.")
+            }
+            for item in allItems {
+                let digest = DomainValidation.sha256Hex(item.data)
+                if let existing = stagedPhotos[item.id] {
+                    guard existing.uid == uid,
+                          existing.submissionId == submissionId,
+                          existing.side == item.side,
+                          existing.sha256 == digest else {
+                        throw AppError.validation("Uploaded photo metadata did not match. Retry sending your submission.")
+                    }
+                } else {
+                    stagedPhotos[item.id] = StagedPhotoRecord(
+                        uid: uid,
+                        submissionId: submissionId,
+                        side: item.side,
+                        sha256: digest,
+                        data: item.data
+                    )
+                }
+            }
             submissions[submissionId] = Submission(
                 id: submissionId,
                 uid: uid,
@@ -324,13 +502,16 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
                 amountMinor: chore.amountMinor,
                 status: .pending,
                 completedAt: completedAt,
+                submittedAt: nowProvider(),
                 week: week,
                 revision: 0,
                 fingerprint: fingerprint,
                 beforeCapturedAt: beforeCapturedAt,
-                afterCapturedAt: afterCapturedAt
+                afterCapturedAt: afterCapturedAt,
+                beforePhotoIds: before.map(\.id),
+                afterPhotoIds: after.map(\.id)
             )
-            photos[submissionId] = (before, after)
+            photos[submissionId] = (beforeDataList, afterDataList)
             return try snapshotLocked()
         }
     }
@@ -354,6 +535,11 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
             guard existing.revision == revision else {
                 throw AppError.validation("This submission changed. Refresh before updating the completion time.")
             }
+            try DomainValidation.validateLateness(
+                of: completedAt,
+                submittedAt: existing.submittedAt ?? nowProvider(),
+                household: household
+            )
             try ensureUnlockedLocked(uid: existing.uid, week: existing.week)
             if nextWeek != existing.week {
                 try ensureUnlockedLocked(uid: existing.uid, week: nextWeek)
@@ -378,12 +564,22 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
                 choreId: existing.choreId,
                 title: existing.title,
                 amountMinor: existing.amountMinor,
+                originalAmountMinor: existing.originalAmountMinor,
                 status: existing.status,
                 completedAt: completedAt,
+                submittedAt: existing.submittedAt,
                 week: nextWeek,
                 revision: existing.revision + 1,
                 fingerprint: existing.fingerprint,
-                rejectionReason: existing.rejectionReason
+                rejectionReason: existing.rejectionReason,
+                adminComment: existing.adminComment,
+                reviewHistory: existing.reviewHistory,
+                photosPurged: existing.photosPurged,
+                beforeCapturedAt: existing.beforeCapturedAt,
+                afterCapturedAt: existing.afterCapturedAt,
+                reviewedByUid: existing.reviewedByUid,
+                beforePhotoIds: existing.beforePhotoIds,
+                afterPhotoIds: existing.afterPhotoIds
             )
             return try snapshotLocked()
         }
@@ -409,6 +605,9 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
             try ensureUnlockedLocked(uid: existing.uid, week: existing.week)
             submissions.removeValue(forKey: submissionId)
             photos.removeValue(forKey: submissionId)
+            for pid in existing.beforePhotoIds + existing.afterPhotoIds {
+                stagedPhotos.removeValue(forKey: pid)
+            }
             return try snapshotLocked()
         }
     }
@@ -417,16 +616,27 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
         submissionId: String,
         status: SubmissionStatus,
         revision: Int,
-        rejectionReason: String?
+        rejectionReason: String?,
+        grantedAmountMinor: Int? = nil
     ) async throws -> HouseholdSnapshot {
         guard status == .approved || status == .rejected else {
             throw AppError.validation("Invalid review status.")
         }
-        let cleanReason = status == .rejected
-            ? try DomainValidation.optionalText(rejectionReason, label: "Rejection reason", max: 200)
-            : nil
+        if status == .approved, let grantedAmountMinor {
+            guard (0...DomainValidation.maxChoreMinor).contains(grantedAmountMinor) else {
+                throw AppError.validation("Reward override must be 0 or greater and within the allowed limit.")
+            }
+        }
+        let cleanComment = try DomainValidation.optionalText(
+            rejectionReason,
+            label: "Comment",
+            max: DomainValidation.maxAdminCommentLength
+        )
         return try lock.withLock {
             try requireAdminLocked()
+            if try requireHouseholdLocked().rules.requireRejectionComment && status == .rejected && cleanComment == nil {
+                throw AppError.validation("Add a comment explaining the rejection.")
+            }
             guard let existing = submissions[submissionId] else {
                 throw AppError.validation("Submission not found.")
             }
@@ -434,7 +644,14 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
                 throw AppError.validation("Family admins cannot review their own submissions.")
             }
             try ensureUnlockedLocked(uid: existing.uid, week: existing.week)
-            if existing.status == status && existing.rejectionReason == cleanReason {
+            let usualAmount = existing.usualAmountMinor
+            let targetAmount: Int = status == .approved
+                ? (grantedAmountMinor ?? existing.amountMinor)
+                : usualAmount
+
+            if existing.status == status
+                && existing.amountMinor == targetAmount
+                && existing.displayComment == cleanComment {
                 return try snapshotLocked()
             }
             guard existing.status != .rejected else {
@@ -443,28 +660,64 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
             guard existing.revision == revision else {
                 throw AppError.validation("The submission changed. Check the latest details before reviewing it.")
             }
+            var history = existing.reviewHistory
+            if history.isEmpty && existing.status != .pending {
+                history.append(ReviewRecord(
+                    status: existing.status,
+                    comment: existing.displayComment,
+                    reviewedByUid: existing.reviewedByUid,
+                    reviewedAt: existing.completedAt,
+                    grantedAmountMinor: existing.status == .approved ? existing.amountMinor : nil
+                ))
+            }
+            history.append(ReviewRecord(
+                status: status,
+                comment: cleanComment,
+                reviewedByUid: uid,
+                reviewedAt: nowProvider(),
+                grantedAmountMinor: status == .approved ? targetAmount : nil
+            ))
+            let storedOriginal: Int? = if status == .approved && (existing.originalAmountMinor != nil || targetAmount != usualAmount) {
+                usualAmount
+            } else {
+                existing.originalAmountMinor
+            }
             submissions[submissionId] = Submission(
                 id: existing.id,
                 uid: existing.uid,
                 choreId: existing.choreId,
                 title: existing.title,
-                amountMinor: existing.amountMinor,
+                amountMinor: targetAmount,
+                originalAmountMinor: storedOriginal,
                 status: status,
                 completedAt: existing.completedAt,
+                submittedAt: existing.submittedAt,
                 week: existing.week,
                 revision: existing.revision + 1,
                 fingerprint: existing.fingerprint,
-                rejectionReason: cleanReason,
+                rejectionReason: status == .rejected ? cleanComment : nil,
+                adminComment: cleanComment,
+                reviewHistory: history,
                 photosPurged: existing.photosPurged,
                 beforeCapturedAt: existing.beforeCapturedAt,
                 afterCapturedAt: existing.afterCapturedAt,
-                reviewedByUid: uid
+                reviewedByUid: uid,
+                beforePhotoIds: existing.beforePhotoIds,
+                afterPhotoIds: existing.afterPhotoIds
             )
             return try snapshotLocked()
         }
     }
 
     func proof(submissionId: String) async throws -> (Data, Data) {
+        let sets = try await proofSets(submissionId: submissionId)
+        guard let b = sets.before.first, let a = sets.after.first else {
+            throw AppError.message("Proof photos not found.")
+        }
+        return (b, a)
+    }
+
+    func proofSets(submissionId: String) async throws -> (before: [Data], after: [Data]) {
         try lock.withLock {
             guard let member = members[uid], member.active, let submission = submissions[submissionId] else {
                 throw AppError.validation("You cannot view this proof.")
@@ -475,10 +728,20 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
             guard !submission.photosPurged else {
                 throw AppError.validation("Proof photos for this paid week were cleared to save iCloud storage.")
             }
-            guard let pair = photos[submissionId] else {
+            if !submission.beforePhotoIds.isEmpty || !submission.afterPhotoIds.isEmpty {
+                let before = submission.beforePhotoIds.compactMap { stagedPhotos[$0]?.data }
+                let after = submission.afterPhotoIds.compactMap { stagedPhotos[$0]?.data }
+                guard before.count == submission.beforePhotoIds.count,
+                      after.count == submission.afterPhotoIds.count,
+                      !before.isEmpty, !after.isEmpty else {
+                    throw AppError.message("One or more proof photos could not be loaded.")
+                }
+                return (before, after)
+            }
+            guard let pair = photos[submissionId], !pair.0.isEmpty, !pair.1.isEmpty else {
                 throw AppError.message("Proof photos not found.")
             }
-            return pair
+            return (pair.0, pair.1)
         }
     }
 
@@ -496,15 +759,25 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
                     choreId: sub.choreId,
                     title: sub.title,
                     amountMinor: sub.amountMinor,
+                    originalAmountMinor: sub.originalAmountMinor,
                     status: sub.status,
                     completedAt: sub.completedAt,
+                    submittedAt: sub.submittedAt,
                     week: sub.week,
                     revision: sub.revision,
                     fingerprint: sub.fingerprint,
                     rejectionReason: sub.rejectionReason,
-                    photosPurged: true
+                    adminComment: sub.adminComment,
+                    reviewHistory: sub.reviewHistory,
+                    photosPurged: true,
+                    beforeCapturedAt: sub.beforeCapturedAt,
+                    afterCapturedAt: sub.afterCapturedAt,
+                    reviewedByUid: sub.reviewedByUid
                 )
                 photos.removeValue(forKey: id)
+                for pid in sub.beforePhotoIds + sub.afterPhotoIds {
+                    stagedPhotos.removeValue(forKey: pid)
+                }
             }
             return try snapshotLocked()
         }
@@ -557,6 +830,83 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
         }
     }
 
+    func addAdHocReward(
+        rewardId: String,
+        uid targetUID: String,
+        reason: String,
+        amountMinor: Int,
+        occurredAt: Date
+    ) async throws -> HouseholdSnapshot {
+        let cleanReason = try DomainValidation.text(reason, label: "Reason", max: 120)
+        guard amountMinor != 0, abs(amountMinor) <= DomainValidation.maxChoreMinor else {
+            throw AppError.validation("Enter a non-zero reward amount within the allowed limit.")
+        }
+        return try lock.withLock {
+            try requireAdminLocked()
+            let household = try requireHouseholdLocked()
+            guard targetUID != household.adminUid && targetUID != uid else {
+                throw AppError.validation("Ad-hoc rewards can only be given to non-admin family members.")
+            }
+            guard let target = members[targetUID] else {
+                throw AppError.validation("Member not found.")
+            }
+            guard target.active else {
+                throw AppError.validation("Ad-hoc rewards can only be given to active family members.")
+            }
+            guard !target.isAdmin else {
+                throw AppError.validation("Ad-hoc rewards can only be given to non-admin family members.")
+            }
+            let week = try DomainValidation.completion(occurredAt, household: household, now: nowProvider())
+            if let existing = adHocRewards[rewardId] {
+                guard existing.uid == targetUID,
+                      existing.amountMinor == amountMinor,
+                      existing.week == week,
+                      existing.reason == cleanReason else {
+                    throw AppError.validation("A different reward was already recorded from this form. Refresh Rewards to review or reverse it.")
+                }
+                return try snapshotLocked()
+            }
+            try ensureUnlockedLocked(uid: targetUID, week: week)
+            adHocRewards[rewardId] = AdHocReward(
+                id: rewardId,
+                uid: targetUID,
+                reason: cleanReason,
+                amountMinor: amountMinor,
+                occurredAt: occurredAt,
+                week: week,
+                createdByUid: uid
+            )
+            return try snapshotLocked()
+        }
+    }
+
+    func reverseAdHocReward(rewardId: String, reason: String?) async throws -> HouseholdSnapshot {
+        let cleanReason = try DomainValidation.optionalText(reason, label: "Reversal reason", max: 120)
+        return try lock.withLock {
+            try requireAdminLocked()
+            guard let existing = adHocRewards[rewardId] else {
+                throw AppError.validation("Reward not found.")
+            }
+            if existing.isReversed {
+                return try snapshotLocked()
+            }
+            try ensureUnlockedLocked(uid: existing.uid, week: existing.week)
+            adHocRewards[rewardId] = AdHocReward(
+                id: existing.id,
+                uid: existing.uid,
+                reason: existing.reason,
+                amountMinor: existing.amountMinor,
+                occurredAt: existing.occurredAt,
+                week: existing.week,
+                createdByUid: existing.createdByUid,
+                reversedAt: nowProvider(),
+                reversedByUid: uid,
+                reversalReason: cleanReason
+            )
+            return try snapshotLocked()
+        }
+    }
+
     func preparePayout(uid targetUID: String, week: String, expectedMinor: Int) async throws -> HouseholdSnapshot {
         try lock.withLock {
             try requireAdminLocked()
@@ -578,11 +928,19 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
         }
     }
 
-    func oneStepPay(uid targetUID: String, week: String, expectedMinor: Int) async throws -> HouseholdSnapshot {
+    func oneStepPay(
+        uid targetUID: String,
+        week: String,
+        expectedMinor: Int,
+        paymentMethod: PayoutMethodKind? = nil
+    ) async throws -> HouseholdSnapshot {
         try lock.withLock {
             try requireAdminLocked()
             try validatePayableWeekLocked(targetUID: targetUID, week: week, expectedMinor: expectedMinor)
             let key = "\(week)_\(targetUID)"
+            if let existing = payouts[key], existing.state == "prepared" || existing.payoutId != nil {
+                throw AppError.validation("This week is locked for payment. Refresh and confirm the locked payout instead.")
+            }
             payouts[key] = RewardPayout(
                 id: key,
                 uid: targetUID,
@@ -592,13 +950,20 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
                 lockedMinor: expectedMinor,
                 paidAt: nowProvider(),
                 paidMinor: expectedMinor,
-                paidByUid: uid
+                paidByUid: uid,
+                paymentMethod: paymentMethod
             )
             return try snapshotLocked()
         }
     }
 
-    func pay(uid targetUID: String, week: String, expectedMinor: Int, payoutId: String) async throws -> HouseholdSnapshot {
+    func pay(
+        uid targetUID: String,
+        week: String,
+        expectedMinor: Int,
+        payoutId: String,
+        paymentMethod: PayoutMethodKind? = nil
+    ) async throws -> HouseholdSnapshot {
         try lock.withLock {
             try requireAdminLocked()
             let key = "\(week)_\(targetUID)"
@@ -626,7 +991,8 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
                 lockedMinor: lockedMinor,
                 paidAt: nowProvider(),
                 paidMinor: lockedMinor,
-                paidByUid: uid
+                paidByUid: uid,
+                paymentMethod: paymentMethod
             )
             return try snapshotLocked()
         }
@@ -670,7 +1036,8 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
         let weeks = RewardLedger.weeks(
             submissions: Array(submissions.values),
             payouts: Array(payouts.values),
-            deductions: Array(deductions.values)
+            deductions: Array(deductions.values),
+            adHocRewards: Array(adHocRewards.values)
         )
         guard let target = weeks.first(where: { $0.uid == targetUID && $0.week == week }) else {
             throw AppError.validation("No rewards for this week.")
@@ -719,7 +1086,8 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
             chores: Array(chores.values),
             submissions: Array(submissions.values),
             payouts: Array(payouts.values),
-            deductions: Array(deductions.values)
+            deductions: Array(deductions.values),
+            adHocRewards: Array(adHocRewards.values)
         )
     }
 }
@@ -772,9 +1140,9 @@ extension LocalBackend {
             backend.members = [
                 "admin-dad": Member(id: "admin-dad", displayName: "Dad", role: "admin"),
                 "admin-mom": Member(id: "admin-mom", displayName: "Mom", role: "admin"),
-                "kid-alex": Member(id: "kid-alex", displayName: "Alex", role: "member"),
-                "kid-maya": Member(id: "kid-maya", displayName: "Maya", role: "member"),
-                "kid-sam": Member(id: "kid-sam", displayName: "Sam", role: "member"),
+                "kid-alex": Member(id: "kid-alex", displayName: "Alex", role: "member", payoutMethod: .appleCash, payoutDestination: "+15550101234"),
+                "kid-maya": Member(id: "kid-maya", displayName: "Maya", role: "member", payoutMethod: .venmo, payoutDestination: "maya-chores"),
+                "kid-sam": Member(id: "kid-sam", displayName: "Sam", role: "member", payoutMethod: .cash),
             ]
             backend.chores = [
                 "c1": Chore(id: "c1", title: "Kitchen Dinner Cleanup", amountMinor: 800, active: true, details: "Clear table, load dishwasher, and wipe counters.", dailyLimit: 1, dailyLimitScope: .household),
@@ -797,13 +1165,13 @@ extension LocalBackend {
                 "s7": Submission(id: "s7", uid: "kid-maya", choreId: "c6", title: "Vacuum Living Room & Rug", amountMinor: 1400, status: .approved, completedAt: lastWeekDate, week: lastWeek, revision: 1, fingerprint: "demo7", reviewedByUid: "admin-dad"),
                 "s8": Submission(id: "s8", uid: "kid-alex", choreId: "c6", title: "Vacuum Living Room & Rug", amountMinor: 2200, status: .approved, completedAt: twoWeeksAgo, week: earlierWeek, revision: 1, fingerprint: "demo8", reviewedByUid: "admin-dad"),
             ]
-            backend.photos["s1"] = (beforePhoto, afterPhoto)
-            backend.photos["s2"] = (beforePhoto, afterPhoto)
+            backend.photos["s1"] = ([beforePhoto], [afterPhoto])
+            backend.photos["s2"] = ([beforePhoto], [afterPhoto])
             backend.deductions = [
                 "d1": RewardDeduction(id: "d1", uid: "kid-sam", reason: "Screen time rule broken", amountMinor: 100, occurredAt: oneHourAgo, week: thisWeek, createdByUid: "admin-dad")
             ]
             backend.payouts = [
-                "\(earlierWeek)_kid-alex": RewardPayout(id: "\(earlierWeek)_kid-alex", uid: "kid-alex", week: earlierWeek, state: "paid", payoutId: "pay-1", lockedMinor: 2200, paidAt: lastWeekDate, paidMinor: 2200, paidByUid: "admin-dad")
+                "\(earlierWeek)_kid-alex": RewardPayout(id: "\(earlierWeek)_kid-alex", uid: "kid-alex", week: earlierWeek, state: "paid", payoutId: "pay-1", lockedMinor: 2200, paidAt: lastWeekDate, paidMinor: 2200, paidByUid: "admin-dad", paymentMethod: .appleCash)
             ]
         }
         return backend

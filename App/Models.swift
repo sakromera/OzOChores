@@ -10,6 +10,7 @@ struct Household: Equatable, Codable, Sendable {
     let timeZone: String
     let createdAt: Date
     let adminUid: String
+    var rules: HouseholdRules
 
     init(
         id: String = "household",
@@ -18,7 +19,8 @@ struct Household: Equatable, Codable, Sendable {
         digits: Int,
         timeZone: String,
         createdAt: Date,
-        adminUid: String = ""
+        adminUid: String = "",
+        rules: HouseholdRules = HouseholdRules()
     ) {
         self.id = id
         self.name = name
@@ -27,9 +29,28 @@ struct Household: Equatable, Codable, Sendable {
         self.timeZone = timeZone
         self.createdAt = createdAt
         self.adminUid = adminUid
+        self.rules = rules
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        currency = try c.decode(String.self, forKey: .currency)
+        digits = try c.decode(Int.self, forKey: .digits)
+        timeZone = try c.decode(String.self, forKey: .timeZone)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        adminUid = try c.decode(String.self, forKey: .adminUid)
+        rules = try c.decodeIfPresent(HouseholdRules.self, forKey: .rules) ?? HouseholdRules()
     }
 
     var zone: TimeZone? { TimeZone(identifier: timeZone) }
+
+    /// Stable per-household fingerprint distinguishing different household instances even when CloudKit uses the same zone name.
+    var instanceKey: String {
+        let ms = Int64((createdAt.timeIntervalSince1970 * 1_000).rounded(.down))
+        return String(DomainValidation.sha256Hex(Data("\(id)|\(adminUid)|\(ms)".utf8)).prefix(24))
+    }
 
     var localizedTimeZoneName: String {
         guard let zone else { return timeZone }
@@ -50,25 +71,94 @@ struct Household: Equatable, Codable, Sendable {
         return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
     }
 
-    func week(containing date: Date) -> String {
+    func dayLabel(for date: Date, relativeTo now: Date = Date()) -> String {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = zone ?? .gmt
-        calendar.firstWeekday = 1
-        let start = calendar.dateInterval(of: .weekOfYear, for: date)?.start ?? date
-        let parts = calendar.dateComponents([.year, .month, .day], from: start)
-        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+        if calendar.isDate(date, inSameDayAs: now) { return "Today" }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+           calendar.isDate(date, inSameDayAs: yesterday) {
+            return "Yesterday"
+        }
+        let formatter = DateFormatter()
+        formatter.timeZone = calendar.timeZone
+        formatter.setLocalizedDateFormatFromTemplate("EEEMMMd")
+        return formatter.string(from: date)
     }
 
-    /// Formats a "YYYY-MM-DD" Sunday week key as a human-readable range like "Dec 20 – Dec 26".
-    func weekRangeLabel(for weekKey: String) -> String {
-        let parts = weekKey.split(separator: "-").compactMap { Int($0) }
-        guard parts.count == 3 else { return "Week of \(weekKey)" }
+    /// Recent calendar days (newest first, up to `maxDays`) that can still be submitted: on or after household creation,
+    /// within the family's late-submission limit, and in unlocked weeks.
+    func recentOpenDays(endingAt now: Date, maxDays: Int = 7, lockedWeeks: Set<String> = []) -> [Date] {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = zone ?? .gmt
-        guard let start = calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2])),
-              let end = calendar.date(byAdding: .day, value: 6, to: start) else {
+        let todayStart = calendar.startOfDay(for: now)
+        var days: [Date] = []
+        let dayCount = min(maxDays, rules.lateSubmissionDays.map { $0 + 1 } ?? maxDays)
+        for offset in 0..<dayCount {
+            guard let dayStart = calendar.date(byAdding: .day, value: -offset, to: todayStart) else { continue }
+            guard dayStart >= earliestCompletionDate else { break }
+            let probe = calendar.date(byAdding: .hour, value: 12, to: dayStart) ?? dayStart
+            let weekKey = week(containing: probe)
+            if !lockedWeeks.contains(weekKey) {
+                days.append(probe)
+            }
+        }
+        return days
+    }
+
+    /// Day weeks start on at `date` (1 = Sunday … 7 = Saturday).
+    func weekStartDay(on date: Date) -> Int {
+        rules.weekStartDay(on: dayKey(for: date))
+    }
+
+    static func weekdayName(_ weekday: Int) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = .current
+        return calendar.standaloneWeekdaySymbols[weekday - 1]
+    }
+
+    /// Key of the reward week containing `date`: the "YYYY-MM-DD" of its first day.
+    func week(containing date: Date) -> String {
+        rules.week(containing: dayKey(for: date))
+    }
+
+    /// Applies an admin's edits on top of the current rules, so two admins changing different rules both keep their change.
+    func rules(applying changes: [HouseholdRuleChange], now: Date = Date()) throws -> HouseholdRules {
+        var updated = rules
+        for change in changes {
+            switch change {
+            case .maxPhotosPerSide(let count) where HouseholdRules.photosPerSideRange.contains(count):
+                updated.maxPhotosPerSide = count
+            case .photoGapWarningHours(let hours) where (0...72).contains(hours):
+                updated.photoGapWarningHours = hours
+            case .lateSubmissionDays(let days) where (0...90).contains(days ?? 0):
+                updated.lateSubmissionDays = days
+            case .requireRejectionComment(let required):
+                updated.requireRejectionComment = required
+            case .largeRewardMultiplier(let multiplier) where multiplier == 0 || (2...100).contains(multiplier):
+                updated.largeRewardMultiplier = multiplier
+            case .weekStartDay(let weekday) where (1...7).contains(weekday):
+                updated.scheduleWeekStart(weekday, today: dayKey(for: now))
+            default:
+                throw AppError.validation("That house rule value isn’t supported.")
+            }
+        }
+        return updated
+    }
+
+    /// Midnight at the start of a "YYYY-MM-DD" day in the household's time zone.
+    func date(fromDayKey key: String) -> Date? {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone ?? .gmt
+        return DayKey.components(key).flatMap(calendar.date(from:))
+    }
+
+    /// Formats a "YYYY-MM-DD" week key as a human-readable range like "Dec 20 – Dec 26".
+    func weekRangeLabel(for weekKey: String) -> String {
+        guard let start = date(fromDayKey: weekKey), let end = date(fromDayKey: rules.lastDay(ofWeek: weekKey)) else {
             return "Week of \(weekKey)"
         }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone ?? .gmt
         let startFmt = DateFormatter()
         startFmt.timeZone = calendar.timeZone
         startFmt.setLocalizedDateFormatFromTemplate("MMMd")
@@ -90,6 +180,12 @@ struct Household: Equatable, Codable, Sendable {
 
     func money(_ minor: Int) -> String {
         (Decimal(minor) / scale).formatted(.currency(code: currency).precision(.fractionLength(digits)))
+    }
+
+    func signedMoney(_ minor: Int) -> String {
+        if minor > 0 { return "+\(money(minor))" }
+        if minor < 0 { return "-\(money(-minor))" }
+        return money(0)
     }
 
     func minorUnits(_ input: String, locale: Locale = .current) throws -> Int {
@@ -115,6 +211,63 @@ struct Household: Equatable, Codable, Sendable {
         return units
     }
 
+    /// Parses a non-negative amount (allowing 0) for review-time reward overrides.
+    func nonNegativeMinorUnits(_ input: String, locale: Locale = .current) throws -> Int {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw AppError.validation("Enter a reward amount (0 or greater).")
+        }
+        if trimmed.hasPrefix("-") {
+            throw AppError.validation("Reward override cannot be negative. Use a deduction or ad-hoc adjustment instead.")
+        }
+        let pieces = trimmed.components(separatedBy: locale.decimalSeparator ?? ".")
+        let fraction = pieces.count == 2 ? pieces[1] : ""
+        let characters = pieces.joined()
+        let numbers = characters.compactMap { character -> Int? in
+            guard character.unicodeScalars.count == 1,
+                  character.unicodeScalars.first?.properties.numericType == .decimal else { return nil }
+            return character.wholeNumberValue
+        }
+        guard pieces.count <= 2, !numbers.isEmpty, numbers.count == characters.count else {
+            throw AppError.validation("Enter a valid number without thousands separators.")
+        }
+        guard fraction.count <= digits else {
+            throw AppError.validation("Use at most \(digits) decimal places for \(currency).")
+        }
+        let minor = numbers.map(String.init).joined() + String(repeating: "0", count: digits - fraction.count)
+        guard let units = Int(minor), (0...DomainValidation.maxChoreMinor).contains(units) else {
+            throw AppError.validation("Enter a reward between 0 and the allowed limit.")
+        }
+        return units
+    }
+
+    func signedMinorUnits(_ input: String, locale: Locale = .current) throws -> Int {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw AppError.validation("Enter a reward amount.")
+        }
+        let isNegative: Bool
+        let magnitudeInput: String
+        if trimmed.hasPrefix("-") || trimmed.hasPrefix("\u{2212}") {
+            isNegative = true
+            magnitudeInput = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if trimmed.hasPrefix("+") {
+            isNegative = false
+            magnitudeInput = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            isNegative = false
+            magnitudeInput = trimmed
+        }
+        guard !magnitudeInput.isEmpty,
+              !magnitudeInput.hasPrefix("+"),
+              !magnitudeInput.hasPrefix("-"),
+              !magnitudeInput.hasPrefix("\u{2212}") else {
+            throw AppError.validation("Enter a valid non-zero reward amount.")
+        }
+        let magnitude = try minorUnits(magnitudeInput, locale: locale)
+        return isNegative ? -magnitude : magnitude
+    }
+
     static func currencyDigits(for code: String) throws -> Int {
         guard Locale.commonISOCurrencyCodes.contains(code) else {
             throw AppError.validation("Choose a supported currency.")
@@ -131,17 +284,202 @@ struct Household: Equatable, Codable, Sendable {
     }
 }
 
+/// Family-wide policies an admin can change in Settings → House rules. The defaults are the app's original fixed rules.
+struct HouseholdRules: Equatable, Codable, Sendable {
+    static let photosPerSideRange = 1...4
+
+    var maxPhotosPerSide = 2
+    /// Hours between Before and After photos before the member sees a warning; 0 turns it off.
+    var photoGapWarningHours = 3
+    /// Days after doing a chore that it can still be submitted; nil allows any day in an unpaid week.
+    var lateSubmissionDays: Int?
+    var requireRejectionComment = false
+    /// Granting more than this many times the usual reward asks the admin to confirm; 0 turns it off.
+    var largeRewardMultiplier = 3
+    /// Every change of the day weeks start on, oldest first. Weeks start on Sunday before the first change.
+    var weekStarts: [WeekStart] = []
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = HouseholdRules()
+        maxPhotosPerSide = try c.decodeIfPresent(Int.self, forKey: .maxPhotosPerSide) ?? defaults.maxPhotosPerSide
+        photoGapWarningHours = try c.decodeIfPresent(Int.self, forKey: .photoGapWarningHours) ?? defaults.photoGapWarningHours
+        lateSubmissionDays = try c.decodeIfPresent(Int.self, forKey: .lateSubmissionDays)
+        requireRejectionComment = try c.decodeIfPresent(Bool.self, forKey: .requireRejectionComment) ?? defaults.requireRejectionComment
+        largeRewardMultiplier = try c.decodeIfPresent(Int.self, forKey: .largeRewardMultiplier) ?? defaults.largeRewardMultiplier
+        weekStarts = try c.decodeIfPresent([WeekStart].self, forKey: .weekStarts) ?? defaults.weekStarts
+    }
+
+    /// Unreadable rules fall back to the defaults so they can never lock a family out of its household.
+    init(json: String?) {
+        self = json.flatMap { try? JSONDecoder().decode(HouseholdRules.self, from: Data($0.utf8)) } ?? HouseholdRules()
+    }
+
+    func json() throws -> String {
+        String(decoding: try JSONEncoder().encode(self), as: UTF8.self)
+    }
+
+    var lateSubmissionLimitText: String? {
+        guard let days = lateSubmissionDays else { return nil }
+        if days == 0 { return "Chores must be submitted on the day they’re done." }
+        return "Chores must be submitted within \(days) day\(days == 1 ? "" : "s") of being done."
+    }
+
+    func isLongPhotoGap(before: Date, after: Date) -> Bool {
+        photoGapWarningHours > 0 && after.timeIntervalSince(before) > TimeInterval(photoGapWarningHours * 3600)
+    }
+
+    func isLargeReward(_ amountMinor: Int, usualMinor: Int) -> Bool {
+        largeRewardMultiplier > 0 && usualMinor > 0 && amountMinor > usualMinor * largeRewardMultiplier
+    }
+}
+
+/// Reward weeks, worked out on "YYYY-MM-DD" day keys.
+extension HouseholdRules {
+    /// Shortest week a change of start day may create; fewer leftover days join the week before them.
+    private static let shortestWeek = 4
+
+    /// The day weeks start on once every scheduled change has begun (1 = Sunday … 7 = Saturday).
+    var latestWeekStartDay: Int { weekStarts.last?.weekday ?? 1 }
+
+    func weekStartDay(on day: String) -> Int {
+        weekStarts.last { $0.from <= day }?.weekday ?? 1
+    }
+
+    /// First day of the week containing `day`.
+    func week(containing day: String) -> String {
+        let start = DayKey.adding(-((DayKey.weekday(of: day) - weekStartDay(on: day) + 7) % 7), to: day)
+        if let next = weekStarts.first(where: { $0.from > day }),
+           DayKey.days(from: start, to: next.from) < Self.shortestWeek {
+            return DayKey.adding(-7, to: start)
+        }
+        return start
+    }
+
+    /// Last day of the week that starts on `week`. Only the week right before a new start day isn't 7 days long.
+    func lastDay(ofWeek week: String) -> String {
+        if let next = weekStarts.first(where: { $0.from > week }),
+           DayKey.days(from: week, to: next.from) < 7 + Self.shortestWeek {
+            return DayKey.adding(-1, to: next.from)
+        }
+        return DayKey.adding(6, to: week)
+    }
+
+    /// Schedules weeks to start on `weekday`. Days up to and including tomorrow never move to another week, so past and
+    /// paid weeks keep their dates even if the save lands after midnight. The week before the change lasts 4 to 10 days.
+    mutating func scheduleWeekStart(_ weekday: Int, today: String) {
+        let settled = DayKey.adding(1, to: today)
+        let upcoming = weekStarts.first { $0.from > settled }
+        var updated = self
+        updated.weekStarts.removeAll { $0.from > settled }
+        // Upcoming changes are replaced, except one that the current week was already extended for.
+        if let upcoming, updated.week(containing: settled) != week(containing: settled) {
+            updated.weekStarts.append(upcoming)
+        }
+        if weekday != updated.latestWeekStartDay {
+            let lastStart = max(updated.week(containing: settled), updated.weekStarts.last?.from ?? "")
+            let nextStart = DayKey.adding(7, to: lastStart)
+            let daysEarly = (DayKey.weekday(of: nextStart) - weekday + 7) % 7
+            var from = DayKey.adding(-daysEarly, to: nextStart)
+            if 7 - daysEarly < Self.shortestWeek || from <= settled {
+                from = DayKey.adding(7, to: from)
+            }
+            updated.weekStarts.append(WeekStart(from: from, weekday: weekday))
+        }
+        self = updated
+    }
+}
+
+struct WeekStart: Equatable, Codable, Sendable {
+    /// "YYYY-MM-DD" of the first week that starts on `weekday`.
+    let from: String
+    /// 1 = Sunday … 7 = Saturday, as in `Calendar`.
+    let weekday: Int
+}
+
+/// A single edited rule. Admins send only what they changed.
+enum HouseholdRuleChange: Equatable, Sendable {
+    case maxPhotosPerSide(Int)
+    case photoGapWarningHours(Int)
+    case lateSubmissionDays(Int?)
+    case requireRejectionComment(Bool)
+    case largeRewardMultiplier(Int)
+    case weekStartDay(Int)
+}
+
+/// Day arithmetic on "YYYY-MM-DD" keys. It runs in GMT so daylight saving can never shift a day.
+enum DayKey {
+    private static let calendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        return calendar
+    }()
+
+    static func components(_ key: String) -> DateComponents? {
+        let parts = key.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        return DateComponents(year: parts[0], month: parts[1], day: parts[2])
+    }
+
+    private static func date(_ key: String) -> Date? {
+        components(key).flatMap(calendar.date(from:))
+    }
+
+    static func adding(_ days: Int, to key: String) -> String {
+        guard let date = date(key), let moved = calendar.date(byAdding: .day, value: days, to: date) else { return key }
+        let parts = calendar.dateComponents([.year, .month, .day], from: moved)
+        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+    }
+
+    static func days(from start: String, to end: String) -> Int {
+        guard let start = date(start), let end = date(end) else { return 0 }
+        return calendar.dateComponents([.day], from: start, to: end).day ?? 0
+    }
+
+    /// 1 = Sunday … 7 = Saturday.
+    static func weekday(of key: String) -> Int {
+        date(key).map { calendar.component(.weekday, from: $0) } ?? 1
+    }
+}
+
 struct Member: Identifiable, Equatable, Codable, Sendable {
     let id: String
     let displayName: String
     let role: String
     let active: Bool
+    let payoutMethod: PayoutMethodKind?
+    let payoutDestination: String?
+    let payoutLabel: String?
 
-    init(id: String, displayName: String, role: String, active: Bool = true) {
+    init(
+        id: String,
+        displayName: String,
+        role: String,
+        active: Bool = true,
+        payoutMethod: PayoutMethodKind? = nil,
+        payoutDestination: String? = nil,
+        payoutLabel: String? = nil
+    ) {
         self.id = id
         self.displayName = displayName
         self.role = role
         self.active = active
+        self.payoutMethod = payoutMethod
+        self.payoutDestination = payoutDestination
+        self.payoutLabel = payoutLabel
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        displayName = try c.decode(String.self, forKey: .displayName)
+        role = try c.decode(String.self, forKey: .role)
+        active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? true
+        payoutMethod = PayoutMethodKind.decodeLenient(try c.decodeIfPresent(String.self, forKey: .payoutMethod))
+        payoutDestination = try c.decodeIfPresent(String.self, forKey: .payoutDestination)
+        payoutLabel = try c.decodeIfPresent(String.self, forKey: .payoutLabel)
     }
 
     var isAdmin: Bool { role == "admin" }
@@ -174,6 +512,8 @@ struct Chore: Identifiable, Equatable, Codable, Sendable {
     let details: String?
     let dailyLimit: Int?
     let dailyLimitScope: DailyLimitScope
+    /// Optional per-chore short-task flag threshold in minutes (nil = use admin default of 5 min; 0 = disabled).
+    let shortTaskThresholdMinutes: Int?
 
     init(
         id: String,
@@ -182,7 +522,8 @@ struct Chore: Identifiable, Equatable, Codable, Sendable {
         active: Bool,
         details: String? = nil,
         dailyLimit: Int? = nil,
-        dailyLimitScope: DailyLimitScope = .perMember
+        dailyLimitScope: DailyLimitScope = .perMember,
+        shortTaskThresholdMinutes: Int? = nil
     ) {
         self.id = id
         self.title = title
@@ -191,12 +532,57 @@ struct Chore: Identifiable, Equatable, Codable, Sendable {
         self.details = details
         self.dailyLimit = dailyLimit
         self.dailyLimitScope = dailyLimitScope
+        self.shortTaskThresholdMinutes = shortTaskThresholdMinutes
     }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        amountMinor = try c.decode(Int.self, forKey: .amountMinor)
+        active = try c.decode(Bool.self, forKey: .active)
+        details = try c.decodeIfPresent(String.self, forKey: .details)
+        dailyLimit = try c.decodeIfPresent(Int.self, forKey: .dailyLimit)
+        dailyLimitScope = try c.decodeIfPresent(DailyLimitScope.self, forKey: .dailyLimitScope) ?? .perMember
+        shortTaskThresholdMinutes = try c.decodeIfPresent(Int.self, forKey: .shortTaskThresholdMinutes)
+    }
+}
+
+enum PhotoSide: String, Equatable, Codable, Sendable {
+    case before
+    case after
+
+    var title: String { rawValue.capitalized }
 }
 
 enum SubmissionStatus: String, Equatable, Codable, Sendable {
     case pending, approved, rejected
     var title: String { rawValue.capitalized }
+}
+
+struct ReviewRecord: Identifiable, Equatable, Codable, Sendable {
+    let id: String
+    let status: SubmissionStatus
+    let comment: String?
+    let reviewedByUid: String?
+    let reviewedAt: Date
+    let grantedAmountMinor: Int?
+
+    init(
+        id: String = UUID().uuidString,
+        status: SubmissionStatus,
+        comment: String? = nil,
+        reviewedByUid: String? = nil,
+        reviewedAt: Date,
+        grantedAmountMinor: Int? = nil
+    ) {
+        self.id = id
+        self.status = status
+        self.comment = comment
+        self.reviewedByUid = reviewedByUid
+        self.reviewedAt = reviewedAt
+        self.grantedAmountMinor = grantedAmountMinor
+    }
 }
 
 struct Submission: Identifiable, Equatable, Codable, Sendable {
@@ -205,16 +591,22 @@ struct Submission: Identifiable, Equatable, Codable, Sendable {
     let choreId: String
     let title: String
     let amountMinor: Int
+    let originalAmountMinor: Int?
     let status: SubmissionStatus
     let completedAt: Date
+    let submittedAt: Date?
     let week: String
     let revision: Int
     let fingerprint: String
     let rejectionReason: String?
+    let adminComment: String?
+    let reviewHistory: [ReviewRecord]
     let photosPurged: Bool
     let beforeCapturedAt: Date?
     let afterCapturedAt: Date?
     let reviewedByUid: String?
+    let beforePhotoIds: [String]
+    let afterPhotoIds: [String]
 
     init(
         id: String,
@@ -222,32 +614,113 @@ struct Submission: Identifiable, Equatable, Codable, Sendable {
         choreId: String,
         title: String,
         amountMinor: Int,
+        originalAmountMinor: Int? = nil,
         status: SubmissionStatus,
         completedAt: Date,
+        submittedAt: Date? = nil,
         week: String,
         revision: Int,
         fingerprint: String,
         rejectionReason: String? = nil,
+        adminComment: String? = nil,
+        reviewHistory: [ReviewRecord] = [],
         photosPurged: Bool = false,
         beforeCapturedAt: Date? = nil,
         afterCapturedAt: Date? = nil,
-        reviewedByUid: String? = nil
+        reviewedByUid: String? = nil,
+        beforePhotoIds: [String] = [],
+        afterPhotoIds: [String] = []
     ) {
         self.id = id
         self.uid = uid
         self.choreId = choreId
         self.title = title
         self.amountMinor = amountMinor
+        self.originalAmountMinor = originalAmountMinor
         self.status = status
         self.completedAt = completedAt
+        self.submittedAt = submittedAt
         self.week = week
         self.revision = revision
         self.fingerprint = fingerprint
         self.rejectionReason = rejectionReason
+        self.adminComment = adminComment
+        self.reviewHistory = reviewHistory
         self.photosPurged = photosPurged
         self.beforeCapturedAt = beforeCapturedAt
         self.afterCapturedAt = afterCapturedAt
         self.reviewedByUid = reviewedByUid
+        self.beforePhotoIds = beforePhotoIds
+        self.afterPhotoIds = afterPhotoIds
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        uid = try c.decode(String.self, forKey: .uid)
+        choreId = try c.decode(String.self, forKey: .choreId)
+        title = try c.decode(String.self, forKey: .title)
+        amountMinor = try c.decode(Int.self, forKey: .amountMinor)
+        originalAmountMinor = try c.decodeIfPresent(Int.self, forKey: .originalAmountMinor)
+        status = try c.decode(SubmissionStatus.self, forKey: .status)
+        completedAt = try c.decode(Date.self, forKey: .completedAt)
+        submittedAt = try c.decodeIfPresent(Date.self, forKey: .submittedAt)
+        week = try c.decode(String.self, forKey: .week)
+        revision = try c.decode(Int.self, forKey: .revision)
+        fingerprint = try c.decode(String.self, forKey: .fingerprint)
+        rejectionReason = try c.decodeIfPresent(String.self, forKey: .rejectionReason)
+        adminComment = try c.decodeIfPresent(String.self, forKey: .adminComment)
+        reviewHistory = try c.decodeIfPresent([ReviewRecord].self, forKey: .reviewHistory) ?? []
+        photosPurged = try c.decodeIfPresent(Bool.self, forKey: .photosPurged) ?? false
+        beforeCapturedAt = try c.decodeIfPresent(Date.self, forKey: .beforeCapturedAt)
+        afterCapturedAt = try c.decodeIfPresent(Date.self, forKey: .afterCapturedAt)
+        reviewedByUid = try c.decodeIfPresent(String.self, forKey: .reviewedByUid)
+        beforePhotoIds = try c.decodeIfPresent([String].self, forKey: .beforePhotoIds) ?? []
+        afterPhotoIds = try c.decodeIfPresent([String].self, forKey: .afterPhotoIds) ?? []
+    }
+
+    var displayComment: String? {
+        if let comment = adminComment?.trimmingCharacters(in: .whitespacesAndNewlines), !comment.isEmpty {
+            return comment
+        }
+        if let legacy = rejectionReason?.trimmingCharacters(in: .whitespacesAndNewlines), !legacy.isEmpty {
+            return legacy
+        }
+        return nil
+    }
+
+    var usualAmountMinor: Int {
+        originalAmountMinor ?? amountMinor
+    }
+
+    var wasRewardOverridden: Bool {
+        originalAmountMinor != nil && amountMinor != originalAmountMinor
+    }
+
+    /// Elapsed duration between Before and After photo captures in seconds; nil if missing or negative (corrupt data).
+    var durationSeconds: TimeInterval? {
+        guard let before = beforeCapturedAt, let after = afterCapturedAt else { return nil }
+        let elapsed = after.timeIntervalSince(before)
+        guard elapsed >= 0 else { return nil }
+        return elapsed
+    }
+
+    /// True when a valid duration is strictly less than `thresholdMinutes` (e.g. < 5 min flagged; exactly 5:00 NOT flagged).
+    func isShortDuration(thresholdMinutes: Int) -> Bool {
+        guard thresholdMinutes > 0, let seconds = durationSeconds else { return false }
+        return seconds < TimeInterval(thresholdMinutes * 60)
+    }
+
+    var formattedDuration: String? {
+        guard let seconds = durationSeconds else { return nil }
+        let totalSeconds = Int(seconds)
+        if totalSeconds < 60 { return "\(totalSeconds) sec" }
+        let minutes = totalSeconds / 60
+        let hours = minutes / 60
+        let remMin = minutes % 60
+        if hours == 0 { return "\(minutes) min" }
+        if remMin == 0 { return "\(hours) hr" }
+        return "\(hours) hr \(remMin) min"
     }
 }
 
@@ -261,6 +734,7 @@ struct RewardPayout: Identifiable, Equatable, Codable, Sendable {
     let paidAt: Date?
     let paidMinor: Int?
     let paidByUid: String?
+    let paymentMethod: PayoutMethodKind?
 
     init(
         id: String,
@@ -271,7 +745,8 @@ struct RewardPayout: Identifiable, Equatable, Codable, Sendable {
         lockedMinor: Int?,
         paidAt: Date?,
         paidMinor: Int?,
-        paidByUid: String? = nil
+        paidByUid: String? = nil,
+        paymentMethod: PayoutMethodKind? = nil
     ) {
         self.id = id
         self.uid = uid
@@ -282,6 +757,21 @@ struct RewardPayout: Identifiable, Equatable, Codable, Sendable {
         self.paidAt = paidAt
         self.paidMinor = paidMinor
         self.paidByUid = paidByUid
+        self.paymentMethod = paymentMethod
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        uid = try c.decode(String.self, forKey: .uid)
+        week = try c.decode(String.self, forKey: .week)
+        state = try c.decode(String.self, forKey: .state)
+        payoutId = try c.decodeIfPresent(String.self, forKey: .payoutId)
+        lockedMinor = try c.decodeIfPresent(Int.self, forKey: .lockedMinor)
+        paidAt = try c.decodeIfPresent(Date.self, forKey: .paidAt)
+        paidMinor = try c.decodeIfPresent(Int.self, forKey: .paidMinor)
+        paidByUid = try c.decodeIfPresent(String.self, forKey: .paidByUid)
+        paymentMethod = PayoutMethodKind.decodeLenient(try c.decodeIfPresent(String.self, forKey: .paymentMethod))
     }
 }
 
@@ -295,43 +785,121 @@ struct RewardDeduction: Identifiable, Equatable, Codable, Sendable {
     let createdByUid: String
 }
 
+/// One-off admin reward (positive bonus or negative adjustment) not tied to a chore submission.
+/// Reversals are recorded in place so history keeps both the original reward and its reversal visible.
+struct AdHocReward: Identifiable, Equatable, Codable, Sendable {
+    let id: String
+    let uid: String
+    let reason: String
+    let amountMinor: Int
+    let occurredAt: Date
+    let week: String
+    let createdByUid: String
+    let reversedAt: Date?
+    let reversedByUid: String?
+    let reversalReason: String?
+
+    init(
+        id: String,
+        uid: String,
+        reason: String,
+        amountMinor: Int,
+        occurredAt: Date,
+        week: String,
+        createdByUid: String,
+        reversedAt: Date? = nil,
+        reversedByUid: String? = nil,
+        reversalReason: String? = nil
+    ) {
+        self.id = id
+        self.uid = uid
+        self.reason = reason
+        self.amountMinor = amountMinor
+        self.occurredAt = occurredAt
+        self.week = week
+        self.createdByUid = createdByUid
+        self.reversedAt = reversedAt
+        self.reversedByUid = reversedByUid
+        self.reversalReason = reversalReason
+    }
+
+    var isReversed: Bool { reversedAt != nil }
+}
+
 struct RewardWeek: Identifiable, Equatable, Codable, Sendable {
     let id: String
     let uid: String
     let week: String
     let approvedMinor: Int
+    let adHocMinor: Int
+    let bonusMinor: Int
     let deductedMinor: Int
+    let negativeAdHocMinor: Int
+    let hasRecordedActivity: Bool
     let pendingMinor: Int
     let pendingCount: Int
     let paidAt: Date?
     let paidMinor: Int?
     let payoutId: String?
+    let paidMethod: PayoutMethodKind?
     let hasBalanceMismatch: Bool
+
+    var totalDeductedMinor: Int { deductedMinor + negativeAdHocMinor }
 
     init(
         id: String? = nil,
         uid: String,
         week: String,
         approvedMinor: Int,
+        adHocMinor: Int = 0,
+        bonusMinor: Int = 0,
         deductedMinor: Int = 0,
+        negativeAdHocMinor: Int = 0,
+        hasRecordedActivity: Bool = false,
         pendingMinor: Int,
         pendingCount: Int,
         paidAt: Date?,
         paidMinor: Int?,
         payoutId: String?,
+        paidMethod: PayoutMethodKind? = nil,
         hasBalanceMismatch: Bool = false
     ) {
         self.id = id ?? "\(week)_\(uid)"
         self.uid = uid
         self.week = week
         self.approvedMinor = approvedMinor
+        self.adHocMinor = adHocMinor
+        self.bonusMinor = bonusMinor
         self.deductedMinor = deductedMinor
+        self.negativeAdHocMinor = negativeAdHocMinor
+        self.hasRecordedActivity = hasRecordedActivity
         self.pendingMinor = pendingMinor
         self.pendingCount = pendingCount
         self.paidAt = paidAt
         self.paidMinor = paidMinor
         self.payoutId = payoutId
+        self.paidMethod = paidMethod
         self.hasBalanceMismatch = hasBalanceMismatch
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        uid = try c.decode(String.self, forKey: .uid)
+        week = try c.decode(String.self, forKey: .week)
+        approvedMinor = try c.decode(Int.self, forKey: .approvedMinor)
+        adHocMinor = try c.decodeIfPresent(Int.self, forKey: .adHocMinor) ?? 0
+        bonusMinor = try c.decodeIfPresent(Int.self, forKey: .bonusMinor) ?? max(0, adHocMinor)
+        deductedMinor = try c.decodeIfPresent(Int.self, forKey: .deductedMinor) ?? 0
+        negativeAdHocMinor = try c.decodeIfPresent(Int.self, forKey: .negativeAdHocMinor) ?? max(0, -adHocMinor)
+        hasRecordedActivity = try c.decodeIfPresent(Bool.self, forKey: .hasRecordedActivity) ?? false
+        pendingMinor = try c.decode(Int.self, forKey: .pendingMinor)
+        pendingCount = try c.decode(Int.self, forKey: .pendingCount)
+        paidAt = try c.decodeIfPresent(Date.self, forKey: .paidAt)
+        paidMinor = try c.decodeIfPresent(Int.self, forKey: .paidMinor)
+        payoutId = try c.decodeIfPresent(String.self, forKey: .payoutId)
+        paidMethod = PayoutMethodKind.decodeLenient(try c.decodeIfPresent(String.self, forKey: .paidMethod))
+        hasBalanceMismatch = try c.decodeIfPresent(Bool.self, forKey: .hasBalanceMismatch) ?? false
     }
 }
 
@@ -339,16 +907,28 @@ enum RewardLedger {
     static func weeks(
         submissions: [Submission],
         payouts: [RewardPayout],
-        deductions: [RewardDeduction] = []
+        deductions: [RewardDeduction] = [],
+        adHocRewards: [AdHocReward] = []
     ) -> [RewardWeek] {
         struct Key: Hashable {
             let uid: String
             let week: String
         }
-        var grouped: [Key: (approved: Int, deducted: Int, pending: Int, pendingCount: Int)] = [:]
+        struct Bucket {
+            var approved = 0
+            var adHoc = 0
+            var bonus = 0
+            var negativeAdHoc = 0
+            var deducted = 0
+            var pending = 0
+            var pendingCount = 0
+            var hasActivity = false
+        }
+        var grouped: [Key: Bucket] = [:]
         for submission in submissions {
             let key = Key(uid: submission.uid, week: submission.week)
-            var totals = grouped[key] ?? (0, 0, 0, 0)
+            var totals = grouped[key] ?? Bucket()
+            totals.hasActivity = true
             switch submission.status {
             case .approved:
                 totals.approved += submission.amountMinor
@@ -360,9 +940,24 @@ enum RewardLedger {
             }
             grouped[key] = totals
         }
+        for reward in adHocRewards {
+            let key = Key(uid: reward.uid, week: reward.week)
+            var totals = grouped[key] ?? Bucket()
+            totals.hasActivity = true
+            if !reward.isReversed {
+                totals.adHoc += reward.amountMinor
+                if reward.amountMinor > 0 {
+                    totals.bonus += reward.amountMinor
+                } else if reward.amountMinor < 0 {
+                    totals.negativeAdHoc += -reward.amountMinor
+                }
+            }
+            grouped[key] = totals
+        }
         for deduction in deductions {
             let key = Key(uid: deduction.uid, week: deduction.week)
-            var totals = grouped[key] ?? (0, 0, 0, 0)
+            var totals = grouped[key] ?? Bucket()
+            totals.hasActivity = true
             totals.deducted += deduction.amountMinor
             grouped[key] = totals
         }
@@ -371,12 +966,12 @@ enum RewardLedger {
             let key = Key(uid: payout.uid, week: payout.week)
             payoutByKey[key] = payout
             if grouped[key] == nil {
-                grouped[key] = (0, 0, 0, 0)
+                grouped[key] = Bucket()
             }
         }
         return grouped.map { key, totals in
             let payout = payoutByKey[key]
-            let netApproved = max(0, totals.approved - totals.deducted)
+            let netApproved = max(0, totals.approved + totals.adHoc - totals.deducted)
             let approved: Int
             let mismatch: Bool
             if let paidMinor = payout?.paidMinor {
@@ -394,12 +989,17 @@ enum RewardLedger {
                 uid: key.uid,
                 week: key.week,
                 approvedMinor: approved,
+                adHocMinor: totals.adHoc,
+                bonusMinor: totals.bonus,
                 deductedMinor: totals.deducted,
+                negativeAdHocMinor: totals.negativeAdHoc,
+                hasRecordedActivity: totals.hasActivity,
                 pendingMinor: totals.pending,
                 pendingCount: totals.pendingCount,
                 paidAt: payout?.paidAt,
                 paidMinor: payout?.paidMinor,
                 payoutId: payout?.payoutId,
+                paidMethod: payout?.paidAt != nil ? payout?.paymentMethod : nil,
                 hasBalanceMismatch: mismatch
             )
         }
@@ -494,8 +1094,8 @@ enum PhotoTimestampExtractor {
 enum DomainValidation {
     static let maxPhotoBytes = 750_000
     static let maxChoreMinor = 100_000_000
-    /// Before and After photos must be taken within 3 hours of each other (covers same-day chores & late-night chores across midnight).
-    static let maxBeforeAfterGapSeconds: TimeInterval = 3 * 3600
+    static let defaultShortTaskThresholdMinutes = 5
+    static let maxAdminCommentLength = 500
     static let clockSkewToleranceSeconds: TimeInterval = 60
 
     static func text(_ value: String, label: String, max: Int = 80) throws -> String {
@@ -531,29 +1131,40 @@ enum DomainValidation {
         return household.week(containing: date)
     }
 
-    /// Validates extracted Before & After photo timestamps and returns the normalized completion date + reward week key.
-    static func validatePhotoTimestamps(
-        before: Date,
-        after: Date,
+    static func validateMultiPhotoTimestamps(
+        before: [Date],
+        after: [Date],
         household: Household,
         now: Date = Date()
-    ) throws -> (completedAt: Date, week: String) {
+    ) throws -> (beforeCapturedAt: Date, afterCapturedAt: Date, completedAt: Date, week: String) {
+        guard !before.isEmpty, !after.isEmpty else {
+            throw AppError.validation("Add at least one Before photo and one After photo with valid capture times.")
+        }
         let maxNow = now.addingTimeInterval(clockSkewToleranceSeconds)
-        guard before <= maxNow, after <= maxNow else {
-            throw AppError.validation("Photo timestamps cannot be in the future.")
+        for date in before + after {
+            guard date <= maxNow else {
+                throw AppError.validation("Photo timestamps cannot be in the future.")
+            }
+            guard date >= household.earliestCompletionDate else {
+                throw AppError.validation("Photos must be taken on or after the day the household was created.")
+            }
         }
-        guard after >= before else {
-            throw AppError.validation("The After photo must be taken after the Before photo.")
+        let earliestBefore = before.min()!
+        let latestBefore = before.max()!
+        let earliestAfter = after.min()!
+        let latestAfter = after.max()!
+        guard earliestAfter >= latestBefore, latestAfter >= earliestBefore else {
+            throw AppError.validation("All After photos must be taken after the Before photos.")
         }
-        let gap = after.timeIntervalSince(before)
-        guard gap <= maxBeforeAfterGapSeconds else {
-            throw AppError.validation("Before and After photos must be taken within 3 hours of each other.")
-        }
-        let completedAt = min(after, now)
-        guard before >= household.earliestCompletionDate, completedAt >= household.earliestCompletionDate else {
-            throw AppError.validation("Photos must be taken on or after the day the household was created.")
-        }
-        return (completedAt, household.week(containing: completedAt))
+        let completedAt = min(latestAfter, now)
+        try validateLateness(of: completedAt, submittedAt: now, household: household)
+        return (earliestBefore, latestAfter, completedAt, household.week(containing: completedAt))
+    }
+
+    static func validateLateness(of completedAt: Date, submittedAt: Date, household: Household) throws {
+        guard let limit = household.rules.lateSubmissionDays, let message = household.rules.lateSubmissionLimitText else { return }
+        let daysLate = DayKey.days(from: household.dayKey(for: completedAt), to: household.dayKey(for: submittedAt))
+        guard daysLate <= limit else { throw AppError.validation(message) }
     }
 
     static func validateJPEG(_ data: Data, label: String) throws {
@@ -572,11 +1183,28 @@ enum DomainValidation {
         }
     }
 
-    static func validateProofPair(before: Data, after: Data) throws {
-        try validateJPEG(before, label: "Before")
-        try validateJPEG(after, label: "After")
-        guard sha256Hex(before) != sha256Hex(after) else {
-            throw AppError.validation("Before and after photos must be different.")
+    static func validateProofSets(before: [Data], after: [Data], maxPerSide: Int) throws {
+        for (side, photos) in [("Before", before), ("After", after)] {
+            guard !photos.isEmpty, photos.count <= maxPerSide else {
+                throw AppError.validation(maxPerSide == 1
+                    ? "Attach one \(side) photo."
+                    : "Attach between 1 and \(maxPerSide) \(side) photos.")
+            }
+        }
+        var seenHashes = Set<String>()
+        for (idx, data) in before.enumerated() {
+            try validateJPEG(data, label: before.count == 1 ? "Before" : "Before #\(idx + 1)")
+            let hash = sha256Hex(data)
+            guard seenHashes.insert(hash).inserted else {
+                throw AppError.validation("Each photo in a submission must be different (duplicate Before photo detected).")
+            }
+        }
+        for (idx, data) in after.enumerated() {
+            try validateJPEG(data, label: after.count == 1 ? "After" : "After #\(idx + 1)")
+            let hash = sha256Hex(data)
+            guard seenHashes.insert(hash).inserted else {
+                throw AppError.validation("Before and after photos must all be different (duplicate photo detected).")
+            }
         }
     }
 
@@ -600,20 +1228,56 @@ enum DomainValidation {
         before: Data,
         after: Data
     ) -> String {
+        fingerprint(choreId: choreId, completedAt: completedAt, expectedMinor: expectedMinor, before: [before], after: [after])
+    }
+
+    static func fingerprint(
+        choreId: String,
+        completedAt: Date,
+        expectedMinor: Int,
+        before: [Data],
+        after: [Data]
+    ) -> String {
         let ms = Int64((completedAt.timeIntervalSince1970 * 1_000).rounded(.down))
-        let payload = "\(choreId)|\(ms)|\(expectedMinor)|\(sha256Hex(before))|\(sha256Hex(after))"
+        let beforeHex = before.map(sha256Hex).joined(separator: ",")
+        let afterHex = after.map(sha256Hex).joined(separator: ",")
+        let payload = "\(choreId)|\(ms)|\(expectedMinor)|\(beforeHex)|\(afterHex)"
         return sha256Hex(Data(payload.utf8))
+    }
+}
+
+enum ShortTaskThresholdSettings {
+    static let defaultsKey = "ozochores.adminShortTaskThresholdMinutes"
+
+    /// Admin-configurable default threshold in minutes (0 = disabled, default = 5 minutes).
+    static var adminDefaultMinutes: Int {
+        get {
+            guard UserDefaults.standard.object(forKey: defaultsKey) != nil else {
+                return DomainValidation.defaultShortTaskThresholdMinutes
+            }
+            return max(0, min(UserDefaults.standard.integer(forKey: defaultsKey), 60))
+        }
+        set {
+            UserDefaults.standard.set(max(0, min(newValue, 60)), forKey: defaultsKey)
+        }
     }
 }
 
 enum AppError: LocalizedError {
     case message(String)
     case validation(String)
+    case payoutConflict
+    case alreadySubmitted
     case accountChanged
     case accessRevoked
 
     var isValidation: Bool {
         if case .validation = self { return true }
+        return false
+    }
+
+    var isPayoutConflict: Bool {
+        if case .payoutConflict = self { return true }
         return false
     }
 
@@ -630,6 +1294,8 @@ enum AppError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .message(let message), .validation(let message): message
+        case .payoutConflict: "Payout details were updated on another device. Reload the latest details or overwrite them."
+        case .alreadySubmitted: "This chore was already sent with other photos. To send these instead, withdraw that one first."
         case .accountChanged: "Your iCloud account changed. Reloading household…"
         case .accessRevoked: "You no longer have access to this household."
         }

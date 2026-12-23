@@ -614,26 +614,23 @@ struct ChoreMarketplaceView: View {
         NavigationStack {
             List {
                 Section {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            categoryChip(title: "All", symbol: "square.grid.2x2", selected: selectedCategory == nil, tint: .accentColor) {
-                                selectedCategory = nil
-                            }
-                            ForEach(ChoreCategory.allCases) { category in
-                                categoryChip(
-                                    title: category.rawValue,
-                                    symbol: category.symbol,
-                                    selected: selectedCategory == category,
-                                    tint: category.tint
-                                ) {
-                                    selectedCategory = category
-                                }
+                    WrappingChipLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                        categoryChip(title: "All", symbol: "square.grid.2x2", selected: selectedCategory == nil, tint: .accentColor) {
+                            selectedCategory = nil
+                        }
+                        ForEach(ChoreCategory.allCases) { category in
+                            categoryChip(
+                                title: category.rawValue,
+                                symbol: category.symbol,
+                                selected: selectedCategory == category,
+                                tint: category.tint
+                            ) {
+                                selectedCategory = category
                             }
                         }
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 2)
                     }
-                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                    .padding(.vertical, 2)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
                     .listRowBackground(Color.clear)
                 }
 
@@ -677,7 +674,7 @@ struct ChoreMarketplaceView: View {
                 }
             }
             .themedListBackground(themeManager.theme)
-            .searchable(text: $searchText, prompt: "Search common chores")
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search common chores")
             .navigationTitle("Chore Marketplace")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -716,9 +713,9 @@ struct ChoreMarketplaceView: View {
                     .font(.caption.weight(.semibold))
                 Text(title)
                     .font(.caption.weight(.semibold))
-                    .lineLimit(1)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
             .background(selected ? tint : Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())

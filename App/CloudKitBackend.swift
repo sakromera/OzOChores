@@ -11,6 +11,7 @@ struct HouseholdSnapshot: Equatable, Codable, Sendable {
     let submissions: [Submission]
     let payouts: [RewardPayout]
     let deductions: [RewardDeduction]
+    let adHocRewards: [AdHocReward]
 
     init(
         uid: String,
@@ -21,7 +22,8 @@ struct HouseholdSnapshot: Equatable, Codable, Sendable {
         chores: [Chore],
         submissions: [Submission],
         payouts: [RewardPayout],
-        deductions: [RewardDeduction] = []
+        deductions: [RewardDeduction] = [],
+        adHocRewards: [AdHocReward] = []
     ) {
         self.uid = uid
         self.household = household
@@ -32,6 +34,7 @@ struct HouseholdSnapshot: Equatable, Codable, Sendable {
         self.submissions = submissions
         self.payouts = payouts
         self.deductions = deductions
+        self.adHocRewards = adHocRewards
     }
 
     init(from decoder: Decoder) throws {
@@ -45,6 +48,7 @@ struct HouseholdSnapshot: Equatable, Codable, Sendable {
         submissions = try c.decode([Submission].self, forKey: .submissions)
         payouts = try c.decode([RewardPayout].self, forKey: .payouts)
         deductions = try c.decodeIfPresent([RewardDeduction].self, forKey: .deductions) ?? []
+        adHocRewards = try c.decodeIfPresent([AdHocReward].self, forKey: .adHocRewards) ?? []
     }
 }
 
@@ -53,6 +57,13 @@ enum DiscoveryResult: Sendable {
     case onboarding(uid: String)
     case needsProfile(household: Household, uid: String)
     case ready(HouseholdSnapshot)
+}
+
+struct StagedProofPhoto: Sendable {
+    let id: String
+    let side: PhotoSide
+    let capturedAt: Date
+    let data: Data
 }
 
 protocol HouseholdBackend: AnyObject, Sendable {
@@ -76,12 +87,36 @@ protocol HouseholdBackend: AnyObject, Sendable {
         amountMinor: Int,
         details: String?,
         dailyLimit: Int?,
-        dailyLimitScope: DailyLimitScope
+        dailyLimitScope: DailyLimitScope,
+        shortTaskThresholdMinutes: Int?
     ) async throws -> HouseholdSnapshot
     func archiveChore(choreId: String) async throws -> HouseholdSnapshot
     func restoreChore(choreId: String) async throws -> HouseholdSnapshot
+    func updateHouseholdRules(_ changes: [HouseholdRuleChange]) async throws -> HouseholdSnapshot
     func updateMemberRole(memberId: String, isAdmin: Bool) async throws -> HouseholdSnapshot
+    func updateMemberPayout(
+        memberId: String,
+        method: PayoutMethodKind?,
+        destination: String?,
+        label: String?,
+        expectedPrevious: MemberPayoutSnapshot?
+    ) async throws -> HouseholdSnapshot
     func removeMember(memberId: String) async throws -> HouseholdSnapshot
+    func uploadProofPhoto(
+        submissionId: String,
+        photoId: String,
+        side: PhotoSide,
+        capturedAt: Date,
+        data: Data
+    ) async throws
+    func deleteStagedProofPhotos(photoIds: [String], submissionId: String) async
+    func submitMulti(
+        submissionId: String,
+        choreId: String,
+        expectedMinor: Int,
+        before: [StagedProofPhoto],
+        after: [StagedProofPhoto]
+    ) async throws -> HouseholdSnapshot
     func submit(
         submissionId: String,
         choreId: String,
@@ -97,9 +132,11 @@ protocol HouseholdBackend: AnyObject, Sendable {
         submissionId: String,
         status: SubmissionStatus,
         revision: Int,
-        rejectionReason: String?
+        rejectionReason: String?,
+        grantedAmountMinor: Int?
     ) async throws -> HouseholdSnapshot
     func proof(submissionId: String) async throws -> (Data, Data)
+    func proofSets(submissionId: String) async throws -> (before: [Data], after: [Data])
     func purgePaidWeekPhotos(uid: String, week: String) async throws -> HouseholdSnapshot
     func addDeduction(
         deductionId: String,
@@ -109,9 +146,17 @@ protocol HouseholdBackend: AnyObject, Sendable {
         occurredAt: Date
     ) async throws -> HouseholdSnapshot
     func removeDeduction(deductionId: String) async throws -> HouseholdSnapshot
+    func addAdHocReward(
+        rewardId: String,
+        uid: String,
+        reason: String,
+        amountMinor: Int,
+        occurredAt: Date
+    ) async throws -> HouseholdSnapshot
+    func reverseAdHocReward(rewardId: String, reason: String?) async throws -> HouseholdSnapshot
     func preparePayout(uid: String, week: String, expectedMinor: Int) async throws -> HouseholdSnapshot
-    func oneStepPay(uid: String, week: String, expectedMinor: Int) async throws -> HouseholdSnapshot
-    func pay(uid: String, week: String, expectedMinor: Int, payoutId: String) async throws -> HouseholdSnapshot
+    func oneStepPay(uid: String, week: String, expectedMinor: Int, paymentMethod: PayoutMethodKind?) async throws -> HouseholdSnapshot
+    func pay(uid: String, week: String, expectedMinor: Int, payoutId: String, paymentMethod: PayoutMethodKind?) async throws -> HouseholdSnapshot
     func cancelPayout(uid: String, week: String, payoutId: String) async throws -> HouseholdSnapshot
 }
 
@@ -123,18 +168,20 @@ actor CloudKitBackend: HouseholdBackend {
         static let member = "Member"
         static let chore = "Chore"
         static let submission = "Submission"
+        static let submissionPhoto = "SubmissionPhoto"
         static let payout = "RewardPayout"
         static let deduction = "RewardDeduction"
+        static let adHocReward = "AdHocReward"
         static let choreDayLock = "ChoreDayLock"
     }
 
     private static let metadataKeys: [CKRecord.FieldKey] = [
-        "name", "currency", "digits", "timeZone", "createdAt", "adminUid",
-        "uid", "displayName", "role", "memberActive",
-        "title", "amountMinor", "active", "details", "dailyLimit", "dailyLimitScope",
-        "choreId", "status", "completedAt", "submittedAt", "reviewedAt", "reviewedByUid", "week", "revision", "fingerprint", "rejectionReason", "photosPurged", "beforeCapturedAt", "afterCapturedAt",
-        "reason", "occurredAt", "createdByUid",
-        "state", "payoutId", "lockedMinor", "paidAt", "paidMinor", "paidByUid", "touchNonce",
+        "name", "currency", "digits", "timeZone", "createdAt", "adminUid", "rulesJson",
+        "uid", "displayName", "role", "memberActive", "payoutMethod", "payoutDestination", "payoutLabel",
+        "title", "amountMinor", "active", "details", "dailyLimit", "dailyLimitScope", "shortTaskThresholdMinutes",
+        "choreId", "status", "completedAt", "submittedAt", "reviewedAt", "reviewedByUid", "week", "revision", "fingerprint", "rejectionReason", "adminComment", "reviewHistoryJson", "originalAmountMinor", "photosPurged", "beforeCapturedAt", "afterCapturedAt", "beforePhotoIds", "afterPhotoIds",
+        "reason", "occurredAt", "createdByUid", "reversedAt", "reversedByUid", "reversalReason",
+        "state", "payoutId", "lockedMinor", "paidAt", "paidMinor", "paidByUid", "paymentMethod", "touchNonce",
     ]
 
     nonisolated let supportsSharing = true
@@ -587,13 +634,19 @@ actor CloudKitBackend: HouseholdBackend {
         amountMinor: Int,
         details: String?,
         dailyLimit: Int?,
-        dailyLimitScope: DailyLimitScope
+        dailyLimitScope: DailyLimitScope,
+        shortTaskThresholdMinutes: Int? = nil
     ) async throws -> HouseholdSnapshot {
         let cleanTitle = try DomainValidation.text(title, label: "Chore name")
         let cleanDetails = try DomainValidation.optionalText(details, label: "Instructions", max: 200)
         if let dailyLimit {
             guard (1...20).contains(dailyLimit) else {
                 throw AppError.validation("Daily limit must be between 1 and 20.")
+            }
+        }
+        if let shortTaskThresholdMinutes {
+            guard (0...60).contains(shortTaskThresholdMinutes) else {
+                throw AppError.validation("Short-task flag threshold must be between 0 and 60 minutes.")
             }
         }
         guard (1...DomainValidation.maxChoreMinor).contains(amountMinor) else {
@@ -621,6 +674,7 @@ actor CloudKitBackend: HouseholdBackend {
             record["details"] = cleanDetails as CKRecordValue?
             record["dailyLimit"] = dailyLimit.map(Int64.init) as CKRecordValue?
             record["dailyLimitScope"] = dailyLimitScope.rawValue as CKRecordValue
+            record["shortTaskThresholdMinutes"] = shortTaskThresholdMinutes.map(Int64.init) as CKRecordValue?
             record["assignedToUid"] = nil
             let confirmed = try await saveRecords([record], in: context.database)
             return try snapshotAfterCommit(saving: confirmed, deleting: [], context: context)
@@ -652,6 +706,38 @@ actor CloudKitBackend: HouseholdBackend {
         }
     }
 
+    func updateHouseholdRules(_ changes: [HouseholdRuleChange]) async throws -> HouseholdSnapshot {
+        do {
+            let context = try requireContext()
+            let caller = try parseMember(try await context.database.record(
+                for: memberRecordID(uid: context.uid, zoneID: context.zoneID)
+            ))
+            guard caller.active else { throw AppError.accessRevoked }
+            guard context.isOwner || caller.isAdmin else {
+                throw AppError.validation("Only a household admin can change house rules.")
+            }
+            // iCloud's own timestamps stop a phone with a slow clock from moving days that have already begun.
+            let records = try await fetchAllMetadataRecords(in: context.database, zoneID: context.zoneID, incremental: true)
+            let now = max(Date(), records.compactMap(\.modificationDate).max() ?? .distantPast)
+            for attempt in 0..<3 {
+                let record = try await context.database.record(
+                    for: CKRecord.ID(recordName: "household", zoneID: context.zoneID)
+                )
+                guard context.contextToken == cacheContextToken else { throw AppError.accountChanged }
+                record["rulesJson"] = try parseHousehold(record).rules(applying: changes, now: now).json() as CKRecordValue
+                do {
+                    let confirmed = try await saveRecords([record], in: context.database)
+                    return try snapshotAfterCommit(saving: confirmed, deleting: [], context: context)
+                } catch let ckError as CKError where attempt < 2 && isRetryableServerConflict(ckError) {
+                    continue
+                }
+            }
+            throw AppError.message("Another admin is changing the house rules. Please try again.")
+        } catch {
+            throw mapError(error)
+        }
+    }
+
     func updateMemberRole(memberId: String, isAdmin: Bool) async throws -> HouseholdSnapshot {
         do {
             let context = try requireContext()
@@ -664,6 +750,53 @@ actor CloudKitBackend: HouseholdBackend {
             let record = try await context.database.record(for: memberRecordID(uid: memberId, zoneID: context.zoneID))
             record["role"] = (isAdmin ? "admin" : "member") as CKRecordValue
             let confirmed = try await saveRecords([record], in: context.database)
+            return try snapshotAfterCommit(saving: confirmed, deleting: [], context: context)
+        } catch {
+            throw mapError(error)
+        }
+    }
+
+    func updateMemberPayout(
+        memberId: String,
+        method: PayoutMethodKind?,
+        destination: String?,
+        label: String?,
+        expectedPrevious: MemberPayoutSnapshot? = nil
+    ) async throws -> HouseholdSnapshot {
+        let parsed: ParsedPayoutInput? = try method.map {
+            try PayoutInputParser.parse(method: $0, rawDestination: destination, rawLabel: label)
+        }
+        do {
+            let context = try requireContext()
+            // Verify live caller role and active status from CloudKit instead of relying solely on cached context.isAdmin.
+            let callerRecord = try await context.database.record(
+                for: memberRecordID(uid: context.uid, zoneID: context.zoneID)
+            )
+            let caller = try parseMember(callerRecord)
+            guard caller.active else {
+                throw AppError.accessRevoked
+            }
+            let liveIsAdmin = context.isOwner || caller.isAdmin
+            guard liveIsAdmin || memberId == context.uid else {
+                throw AppError.validation("You can only update your own payout method.")
+            }
+
+            let targetRecord: CKRecord = if memberId == context.uid {
+                callerRecord
+            } else {
+                try await context.database.record(for: memberRecordID(uid: memberId, zoneID: context.zoneID))
+            }
+            let liveTarget = try parseMember(targetRecord)
+            if let expectedPrevious, liveTarget.payoutSnapshot != expectedPrevious {
+                throw AppError.payoutConflict
+            }
+            guard context.contextToken == cacheContextToken else {
+                throw AppError.accountChanged
+            }
+            targetRecord["payoutMethod"] = parsed?.method.rawValue as CKRecordValue?
+            targetRecord["payoutDestination"] = parsed?.destination as CKRecordValue?
+            targetRecord["payoutLabel"] = parsed?.label as CKRecordValue?
+            let confirmed = try await saveRecords([targetRecord], in: context.database)
             return try snapshotAfterCommit(saving: confirmed, deleting: [], context: context)
         } catch {
             throw mapError(error)
@@ -688,6 +821,67 @@ actor CloudKitBackend: HouseholdBackend {
         }
     }
 
+    func uploadProofPhoto(
+        submissionId: String,
+        photoId: String,
+        side: PhotoSide,
+        capturedAt: Date,
+        data: Data
+    ) async throws {
+        try DomainValidation.validateJPEG(data, label: side.title)
+        let digest = DomainValidation.sha256Hex(data)
+        do {
+            let context = try requireContext()
+            guard !context.isAdmin else {
+                throw AppError.validation("Family admins review chores and cannot submit chores for rewards.")
+            }
+            let recID = submissionPhotoRecordID(photoId, zoneID: context.zoneID)
+            if let existing = try await fetchOptionalRecord(id: recID, in: context.database) {
+                if existing["uid"] as? String == context.uid,
+                   existing["submissionId"] as? String == submissionId,
+                   existing["side"] as? String == side.rawValue,
+                   existing["sha256"] as? String == digest {
+                    return
+                }
+                throw AppError.validation("This photo upload ID is already in use by a different photo.")
+            }
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("proof-\(UUID().uuidString).jpg")
+            defer { try? FileManager.default.removeItem(at: tempURL) }
+            try data.write(to: tempURL, options: [.atomic, .completeFileProtection])
+
+            let record = CKRecord(recordType: RecordType.submissionPhoto, recordID: recID)
+            record["submissionId"] = submissionId as CKRecordValue
+            record["uid"] = context.uid as CKRecordValue
+            record["side"] = side.rawValue as CKRecordValue
+            record["capturedAt"] = capturedAt as CKRecordValue
+            record["sha256"] = digest as CKRecordValue
+            record["photoAsset"] = CKAsset(fileURL: tempURL)
+            _ = try await saveRecords([record], in: context.database)
+        } catch {
+            throw mapError(error)
+        }
+    }
+
+    func deleteStagedProofPhotos(photoIds: [String], submissionId: String) async {
+        guard !photoIds.isEmpty, let context = try? requireContext(), !context.isAdmin else { return }
+        // Never delete photos belonging to an already-finalized submission.
+        if (try? await fetchOptionalRecord(id: submissionRecordID(submissionId, zoneID: context.zoneID), in: context.database)) != nil {
+            return
+        }
+        var deletableIDs: [CKRecord.ID] = []
+        for pid in Set(photoIds) {
+            let recID = submissionPhotoRecordID(pid, zoneID: context.zoneID)
+            if let existing = try? await fetchOptionalRecord(id: recID, in: context.database),
+               existing["uid"] as? String == context.uid,
+               existing["submissionId"] as? String == submissionId {
+                deletableIDs.append(recID)
+            }
+        }
+        guard !deletableIDs.isEmpty else { return }
+        _ = try? await modifyRecords(saving: [], deleting: deletableIDs, in: context.database)
+    }
+
     func submit(
         submissionId: String,
         choreId: String,
@@ -697,13 +891,31 @@ actor CloudKitBackend: HouseholdBackend {
         before: Data,
         after: Data
     ) async throws -> HouseholdSnapshot {
-        try DomainValidation.validateProofPair(before: before, after: after)
+        try await submitMulti(
+            submissionId: submissionId,
+            choreId: choreId,
+            expectedMinor: expectedMinor,
+            before: [StagedProofPhoto(id: "before-\(submissionId)-0", side: .before, capturedAt: beforeCapturedAt, data: before)],
+            after: [StagedProofPhoto(id: "after-\(submissionId)-0", side: .after, capturedAt: afterCapturedAt, data: after)]
+        )
+    }
+
+    func submitMulti(
+        submissionId: String,
+        choreId: String,
+        expectedMinor: Int,
+        before: [StagedProofPhoto],
+        after: [StagedProofPhoto]
+    ) async throws -> HouseholdSnapshot {
+        let beforeDataList = before.map(\.data)
+        let afterDataList = after.map(\.data)
+        let latestAfter = after.map(\.capturedAt).max() ?? Date()
         let fingerprint = DomainValidation.fingerprint(
             choreId: choreId,
-            completedAt: afterCapturedAt,
+            completedAt: latestAfter,
             expectedMinor: expectedMinor,
-            before: before,
-            after: after
+            before: beforeDataList,
+            after: afterDataList
         )
 
         do {
@@ -716,9 +928,10 @@ actor CloudKitBackend: HouseholdBackend {
             if let existing = try await fetchOptionalRecord(id: subRecordID, in: context.database) {
                 let existingUID = existing["uid"] as? String
                 let existingFingerprint = existing["fingerprint"] as? String
-                guard existingUID == context.uid, existingFingerprint == fingerprint else {
+                guard existingUID == context.uid else {
                     throw AppError.validation("This submission ID is already in use.")
                 }
+                guard existingFingerprint == fingerprint else { throw AppError.alreadySubmitted }
                 return try await fetchSnapshot(
                     database: context.database,
                     zoneID: context.zoneID,
@@ -732,9 +945,14 @@ actor CloudKitBackend: HouseholdBackend {
                 for: CKRecord.ID(recordName: "household", zoneID: context.zoneID)
             )
             let household = try parseHousehold(householdRecord)
-            let (completedAt, week) = try DomainValidation.validatePhotoTimestamps(
-                before: beforeCapturedAt,
-                after: afterCapturedAt,
+            try DomainValidation.validateProofSets(
+                before: beforeDataList,
+                after: afterDataList,
+                maxPerSide: household.rules.maxPhotosPerSide
+            )
+            let (beforeCapturedAt, afterCapturedAt, completedAt, week) = try DomainValidation.validateMultiPhotoTimestamps(
+                before: before.map(\.capturedAt),
+                after: after.map(\.capturedAt),
                 household: household
             )
 
@@ -781,15 +999,50 @@ actor CloudKitBackend: HouseholdBackend {
                 }
             }
 
-            let tempDir = FileManager.default.temporaryDirectory
-            let beforeURL = tempDir.appendingPathComponent("before-\(UUID().uuidString).jpg")
-            let afterURL = tempDir.appendingPathComponent("after-\(UUID().uuidString).jpg")
-            defer {
-                try? FileManager.default.removeItem(at: beforeURL)
-                try? FileManager.default.removeItem(at: afterURL)
+            // Ensure every photo ID is unique within the submission and matches its verified content digest in CloudKit.
+            let allStagedPhotos = before + after
+            guard Set(allStagedPhotos.map(\.id)).count == allStagedPhotos.count else {
+                throw AppError.validation("Duplicate photo upload IDs detected in this submission.")
             }
-            try before.write(to: beforeURL, options: [.atomic, .completeFileProtection])
-            try after.write(to: afterURL, options: [.atomic, .completeFileProtection])
+
+            let tempDir = FileManager.default.temporaryDirectory
+            var tempURLs: [URL] = []
+            defer {
+                for url in tempURLs { try? FileManager.default.removeItem(at: url) }
+            }
+
+            var missingPhotoRecords: [CKRecord] = []
+            for photo in allStagedPhotos {
+                let recID = submissionPhotoRecordID(photo.id, zoneID: context.zoneID)
+                let expectedDigest = DomainValidation.sha256Hex(photo.data)
+                if let existing = try await fetchOptionalRecord(id: recID, in: context.database) {
+                    guard existing["uid"] as? String == context.uid,
+                          existing["submissionId"] as? String == submissionId,
+                          existing["side"] as? String == photo.side.rawValue,
+                          existing["sha256"] as? String == expectedDigest else {
+                        throw AppError.validation("Uploaded photo metadata did not match. Retry sending your submission.")
+                    }
+                } else {
+                    let fileURL = tempDir.appendingPathComponent("proof-\(UUID().uuidString).jpg")
+                    try photo.data.write(to: fileURL, options: [.atomic, .completeFileProtection])
+                    tempURLs.append(fileURL)
+                    let photoRecord = CKRecord(recordType: RecordType.submissionPhoto, recordID: recID)
+                    photoRecord["submissionId"] = submissionId as CKRecordValue
+                    photoRecord["uid"] = context.uid as CKRecordValue
+                    photoRecord["side"] = photo.side.rawValue as CKRecordValue
+                    photoRecord["capturedAt"] = photo.capturedAt as CKRecordValue
+                    photoRecord["sha256"] = expectedDigest as CKRecordValue
+                    photoRecord["photoAsset"] = CKAsset(fileURL: fileURL)
+                    missingPhotoRecords.append(photoRecord)
+                }
+            }
+
+            // Keep first before/after photo on legacy Submission asset fields for backwards compatibility.
+            let legacyBeforeURL = tempDir.appendingPathComponent("before-\(UUID().uuidString).jpg")
+            let legacyAfterURL = tempDir.appendingPathComponent("after-\(UUID().uuidString).jpg")
+            try before[0].data.write(to: legacyBeforeURL, options: [.atomic, .completeFileProtection])
+            try after[0].data.write(to: legacyAfterURL, options: [.atomic, .completeFileProtection])
+            tempURLs.append(contentsOf: [legacyBeforeURL, legacyAfterURL])
 
             let record = CKRecord(recordType: RecordType.submission, recordID: subRecordID)
             record["uid"] = context.uid as CKRecordValue
@@ -804,10 +1057,12 @@ actor CloudKitBackend: HouseholdBackend {
             record["week"] = week as CKRecordValue
             record["revision"] = Int64(0) as CKRecordValue
             record["fingerprint"] = fingerprint as CKRecordValue
-            record["beforePhoto"] = CKAsset(fileURL: beforeURL)
-            record["afterPhoto"] = CKAsset(fileURL: afterURL)
+            record["beforePhotoIds"] = before.map(\.id) as CKRecordValue
+            record["afterPhotoIds"] = after.map(\.id) as CKRecordValue
+            record["beforePhoto"] = CKAsset(fileURL: legacyBeforeURL)
+            record["afterPhoto"] = CKAsset(fileURL: legacyAfterURL)
 
-            let confirmed = try await saveRecords([record, ledgerRecord] + extraLockRecords, in: context.database)
+            let confirmed = try await saveRecords([record, ledgerRecord] + extraLockRecords + missingPhotoRecords, in: context.database)
             return try snapshotAfterCommit(saving: confirmed, deleting: [], context: context)
         } catch {
             throw mapError(error)
@@ -837,6 +1092,11 @@ actor CloudKitBackend: HouseholdBackend {
             guard submission.revision == revision else {
                 throw AppError.validation("This submission changed. Refresh before updating the completion time.")
             }
+            try DomainValidation.validateLateness(
+                of: completedAt,
+                submittedAt: submission.submittedAt ?? Date(),
+                household: household
+            )
 
             var toSave: [CKRecord] = [record]
             let sourceLedger = try await prepareOpenLedgerRecord(
@@ -917,8 +1177,11 @@ actor CloudKitBackend: HouseholdBackend {
                 database: context.database,
                 zoneID: context.zoneID
             )
-            let confirmed = try await modifyRecords(saving: [ledgerRecord], deleting: [subID], in: context.database)
-            return try snapshotAfterCommit(saving: confirmed, deleting: [subID], context: context)
+            let photoRecordIDs = (submission.beforePhotoIds + submission.afterPhotoIds)
+                .map { submissionPhotoRecordID($0, zoneID: context.zoneID) }
+            let deleteIDs = [subID] + photoRecordIDs
+            let confirmed = try await modifyRecords(saving: [ledgerRecord], deleting: deleteIDs, in: context.database)
+            return try snapshotAfterCommit(saving: confirmed, deleting: deleteIDs, context: context)
         } catch {
             throw mapError(error)
         }
@@ -928,18 +1191,39 @@ actor CloudKitBackend: HouseholdBackend {
         submissionId: String,
         status: SubmissionStatus,
         revision: Int,
-        rejectionReason: String?
+        rejectionReason: String?,
+        grantedAmountMinor: Int? = nil
     ) async throws -> HouseholdSnapshot {
         guard status == .approved || status == .rejected else {
             throw AppError.validation("Invalid review status.")
         }
-        let cleanReason = status == .rejected
-            ? try DomainValidation.optionalText(rejectionReason, label: "Rejection reason", max: 200)
-            : nil
+        if status == .approved, let grantedAmountMinor {
+            guard (0...DomainValidation.maxChoreMinor).contains(grantedAmountMinor) else {
+                throw AppError.validation("Reward override must be 0 or greater and within the allowed limit.")
+            }
+        }
+        let cleanComment = try DomainValidation.optionalText(
+            rejectionReason,
+            label: "Comment",
+            max: DomainValidation.maxAdminCommentLength
+        )
         do {
             let context = try requireContext()
-            guard context.isAdmin else {
+            let callerRecord = try await context.database.record(
+                for: memberRecordID(uid: context.uid, zoneID: context.zoneID)
+            )
+            let caller = try parseMember(callerRecord)
+            guard caller.active else { throw AppError.accessRevoked }
+            guard context.isOwner || caller.isAdmin else {
                 throw AppError.validation("Only a household admin can review submissions.")
+            }
+            if status == .rejected && cleanComment == nil {
+                let householdRecord = try await context.database.record(
+                    for: CKRecord.ID(recordName: "household", zoneID: context.zoneID)
+                )
+                if try parseHousehold(householdRecord).rules.requireRejectionComment {
+                    throw AppError.validation("Add a comment explaining the rejection.")
+                }
             }
             let record = try await context.database.record(for: submissionRecordID(submissionId, zoneID: context.zoneID))
             let submission = try parseSubmission(record)
@@ -953,7 +1237,15 @@ actor CloudKitBackend: HouseholdBackend {
                 zoneID: context.zoneID
             )
 
-            if submission.status == status && submission.rejectionReason == cleanReason {
+            let usualAmount = submission.usualAmountMinor
+            // Rejections never apply a reward override and leave the submission at its usual amount.
+            let targetAmount: Int = status == .approved
+                ? (grantedAmountMinor ?? submission.amountMinor)
+                : usualAmount
+
+            if submission.status == status
+                && submission.amountMinor == targetAmount
+                && submission.displayComment == cleanComment {
                 return try snapshotAfterCommit(saving: [record], deleting: [], context: context)
             }
             guard submission.status != .rejected else {
@@ -963,11 +1255,39 @@ actor CloudKitBackend: HouseholdBackend {
                 throw AppError.validation("The submission changed. Check the latest details before reviewing it.")
             }
 
+            let now = Date()
+            var history = submission.reviewHistory
+            if history.isEmpty && submission.status != .pending {
+                history.append(ReviewRecord(
+                    status: submission.status,
+                    comment: submission.displayComment,
+                    reviewedByUid: submission.reviewedByUid,
+                    reviewedAt: (record["reviewedAt"] as? Date) ?? submission.completedAt,
+                    grantedAmountMinor: submission.status == .approved ? submission.amountMinor : nil
+                ))
+            }
+            history.append(ReviewRecord(
+                status: status,
+                comment: cleanComment,
+                reviewedByUid: context.uid,
+                reviewedAt: now,
+                grantedAmountMinor: status == .approved ? targetAmount : nil
+            ))
+
             record["status"] = status.rawValue as CKRecordValue
-            record["reviewedAt"] = Date() as CKRecordValue
+            record["amountMinor"] = Int64(targetAmount) as CKRecordValue
+            if status == .approved && (submission.originalAmountMinor != nil || targetAmount != usualAmount) {
+                record["originalAmountMinor"] = Int64(usualAmount) as CKRecordValue
+            }
+            record["reviewedAt"] = now as CKRecordValue
             record["reviewedByUid"] = context.uid as CKRecordValue
             record["revision"] = Int64(submission.revision + 1) as CKRecordValue
-            record["rejectionReason"] = cleanReason as CKRecordValue?
+            record["adminComment"] = cleanComment as CKRecordValue?
+            record["rejectionReason"] = (status == .rejected ? cleanComment : nil) as CKRecordValue?
+            if let encodedHistory = try? JSONEncoder().encode(history),
+               let historyString = String(data: encodedHistory, encoding: .utf8) {
+                record["reviewHistoryJson"] = historyString as CKRecordValue
+            }
             let confirmed = try await saveRecords([record, ledgerRecord], in: context.database)
             return try snapshotAfterCommit(saving: confirmed, deleting: [], context: context)
         } catch {
@@ -976,6 +1296,14 @@ actor CloudKitBackend: HouseholdBackend {
     }
 
     func proof(submissionId: String) async throws -> (Data, Data) {
+        let sets = try await proofSets(submissionId: submissionId)
+        guard let firstBefore = sets.before.first, let firstAfter = sets.after.first else {
+            throw AppError.message("Proof photos could not be downloaded from iCloud.")
+        }
+        return (firstBefore, firstAfter)
+    }
+
+    func proofSets(submissionId: String) async throws -> (before: [Data], after: [Data]) {
         do {
             let context = try requireContext()
             let record = try await context.database.record(for: submissionRecordID(submissionId, zoneID: context.zoneID))
@@ -986,19 +1314,39 @@ actor CloudKitBackend: HouseholdBackend {
             guard !submission.photosPurged else {
                 throw AppError.validation("Proof photos for this paid week were cleared to save iCloud storage.")
             }
-            guard let beforeAsset = record["beforePhoto"] as? CKAsset,
-                  let afterAsset = record["afterPhoto"] as? CKAsset,
-                  let beforeURL = beforeAsset.fileURL,
-                  let afterURL = afterAsset.fileURL else {
-                throw AppError.message("Proof photos could not be downloaded from iCloud.")
+
+            func loadPhotoList(ids: [String], legacyKey: String) async throws -> [Data] {
+                if !ids.isEmpty {
+                    var loaded: [Data] = []
+                    for photoId in ids {
+                        guard let photoRecord = try await fetchOptionalRecord(
+                            id: submissionPhotoRecordID(photoId, zoneID: context.zoneID),
+                            in: context.database
+                        ),
+                              let asset = photoRecord["photoAsset"] as? CKAsset,
+                              let url = asset.fileURL,
+                              let data = try? Data(contentsOf: url),
+                              data.count <= DomainValidation.maxPhotoBytes else {
+                            throw AppError.message("One or more proof photos could not be downloaded from iCloud. Tap Retry.")
+                        }
+                        loaded.append(data)
+                    }
+                    return loaded
+                }
+                guard let legacyAsset = record[legacyKey] as? CKAsset,
+                      let legacyURL = legacyAsset.fileURL else {
+                    throw AppError.message("Proof photos could not be downloaded from iCloud.")
+                }
+                let data = try Data(contentsOf: legacyURL)
+                guard data.count <= DomainValidation.maxPhotoBytes else {
+                    throw AppError.message("Proof photos exceeded the allowed size.")
+                }
+                return [data]
             }
-            let beforeData = try Data(contentsOf: beforeURL)
-            let afterData = try Data(contentsOf: afterURL)
-            guard beforeData.count <= DomainValidation.maxPhotoBytes,
-                  afterData.count <= DomainValidation.maxPhotoBytes else {
-                throw AppError.message("Proof photos exceeded the allowed size.")
-            }
-            return (beforeData, afterData)
+
+            let beforeList = try await loadPhotoList(ids: submission.beforePhotoIds, legacyKey: "beforePhoto")
+            let afterList = try await loadPhotoList(ids: submission.afterPhotoIds, legacyKey: "afterPhoto")
+            return (beforeList, afterList)
         } catch {
             throw mapError(error)
         }
@@ -1016,26 +1364,28 @@ actor CloudKitBackend: HouseholdBackend {
                 throw AppError.validation("Only photos from paid weeks can be cleared.")
             }
             let records = try await fetchAllMetadataRecords(in: context.database, zoneID: context.zoneID, incremental: true)
-            let targetIDs = records
+            let targets = records
                 .filter { $0.recordType == RecordType.submission }
-                .compactMap { record -> CKRecord.ID? in
+                .compactMap { record -> (CKRecord.ID, [String])? in
                     guard let sub = try? parseSubmission(record),
                           sub.uid == uid, sub.week == week, !sub.photosPurged else { return nil }
-                    return record.recordID
+                    return (record.recordID, sub.beforePhotoIds + sub.afterPhotoIds)
                 }
             var toSave: [CKRecord] = []
-            for id in targetIDs {
+            var photoDeleteIDs: [CKRecord.ID] = []
+            for (id, photoIds) in targets {
                 let fresh = try await context.database.record(for: id)
                 fresh["beforePhoto"] = nil
                 fresh["afterPhoto"] = nil
                 fresh["photosPurged"] = Int64(1) as CKRecordValue
                 toSave.append(fresh)
+                photoDeleteIDs.append(contentsOf: photoIds.map { submissionPhotoRecordID($0, zoneID: context.zoneID) })
             }
             guard !toSave.isEmpty else {
                 return try snapshotAfterCommit(saving: [], deleting: [], context: context)
             }
-            let confirmed = try await saveRecords(toSave, in: context.database)
-            return try snapshotAfterCommit(saving: confirmed, deleting: [], context: context)
+            let confirmed = try await modifyRecords(saving: toSave, deleting: photoDeleteIDs, in: context.database)
+            return try snapshotAfterCommit(saving: confirmed, deleting: photoDeleteIDs, context: context)
         } catch {
             throw mapError(error)
         }
@@ -1113,19 +1463,187 @@ actor CloudKitBackend: HouseholdBackend {
         }
     }
 
-    func preparePayout(uid: String, week: String, expectedMinor: Int) async throws -> HouseholdSnapshot {
-        try await transitionOpenWeekToPayout(uid: uid, week: week, expectedMinor: expectedMinor, markPaidImmediately: false)
+    func addAdHocReward(
+        rewardId: String,
+        uid targetUID: String,
+        reason: String,
+        amountMinor: Int,
+        occurredAt: Date
+    ) async throws -> HouseholdSnapshot {
+        let cleanReason = try DomainValidation.text(reason, label: "Reason", max: 120)
+        guard amountMinor != 0, abs(amountMinor) <= DomainValidation.maxChoreMinor else {
+            throw AppError.validation("Enter a non-zero reward amount within the allowed limit.")
+        }
+        do {
+            let context = try requireContext()
+            let callerRecord = try await context.database.record(
+                for: memberRecordID(uid: context.uid, zoneID: context.zoneID)
+            )
+            let caller = try parseMember(callerRecord)
+            guard caller.active else { throw AppError.accessRevoked }
+            guard context.isOwner || caller.isAdmin else {
+                throw AppError.validation("Only a household admin can give ad-hoc rewards.")
+            }
+
+            let householdRecord = try await context.database.record(
+                for: CKRecord.ID(recordName: "household", zoneID: context.zoneID)
+            )
+            let household = try parseHousehold(householdRecord)
+            guard targetUID != household.adminUid && targetUID != context.uid else {
+                throw AppError.validation("Ad-hoc rewards can only be given to non-admin family members.")
+            }
+            guard let targetRecord = try await fetchOptionalRecord(
+                id: memberRecordID(uid: targetUID, zoneID: context.zoneID),
+                in: context.database
+            ) else {
+                throw AppError.validation("Member not found.")
+            }
+            let targetMember = try parseMember(targetRecord)
+            guard targetMember.active else {
+                throw AppError.validation("Ad-hoc rewards can only be given to active family members.")
+            }
+            guard !targetMember.isAdmin else {
+                throw AppError.validation("Ad-hoc rewards can only be given to non-admin family members.")
+            }
+
+            let week = try DomainValidation.completion(occurredAt, household: household)
+            let recID = adHocRewardRecordID(rewardId, zoneID: context.zoneID)
+            if let existingRecord = try await fetchOptionalRecord(id: recID, in: context.database) {
+                let existing = try parseAdHocReward(existingRecord)
+                guard existing.uid == targetUID,
+                      existing.amountMinor == amountMinor,
+                      existing.week == week,
+                      existing.reason == cleanReason else {
+                    throw AppError.validation("A different reward was already recorded from this form. Refresh Rewards to review or reverse it.")
+                }
+                return try snapshotAfterCommit(saving: [existingRecord], deleting: [], context: context)
+            }
+
+            // Retry open-ledger contention so two admins giving simultaneous rewards to the same member both succeed.
+            for attempt in 0..<3 {
+                let ledgerRecord = try await prepareOpenLedgerRecord(
+                    uid: targetUID,
+                    week: week,
+                    database: context.database,
+                    zoneID: context.zoneID
+                )
+                let record = CKRecord(recordType: RecordType.adHocReward, recordID: recID)
+                record["uid"] = targetUID as CKRecordValue
+                record["reason"] = cleanReason as CKRecordValue
+                record["amountMinor"] = Int64(amountMinor) as CKRecordValue
+                record["occurredAt"] = occurredAt as CKRecordValue
+                record["week"] = week as CKRecordValue
+                record["createdByUid"] = context.uid as CKRecordValue
+                do {
+                    let confirmed = try await saveRecords([record, ledgerRecord], in: context.database)
+                    return try snapshotAfterCommit(saving: confirmed, deleting: [], context: context)
+                } catch let ckError as CKError where attempt < 2 && isRetryableServerConflict(ckError) {
+                    if let existingRecord = try await fetchOptionalRecord(id: recID, in: context.database) {
+                        let existing = try parseAdHocReward(existingRecord)
+                        guard existing.uid == targetUID,
+                              existing.amountMinor == amountMinor,
+                              existing.week == week,
+                              existing.reason == cleanReason else {
+                            throw AppError.validation("A different reward was already recorded from this form. Refresh Rewards to review or reverse it.")
+                        }
+                        return try snapshotAfterCommit(saving: [existingRecord], deleting: [], context: context)
+                    }
+                    continue
+                }
+            }
+            throw AppError.message("Could not save reward due to a simultaneous update. Please try again.")
+        } catch {
+            throw mapError(error)
+        }
     }
 
-    func oneStepPay(uid: String, week: String, expectedMinor: Int) async throws -> HouseholdSnapshot {
-        try await transitionOpenWeekToPayout(uid: uid, week: week, expectedMinor: expectedMinor, markPaidImmediately: true)
+    func reverseAdHocReward(rewardId: String, reason: String?) async throws -> HouseholdSnapshot {
+        let cleanReason = try DomainValidation.optionalText(reason, label: "Reversal reason", max: 120)
+        do {
+            let context = try requireContext()
+            let callerRecord = try await context.database.record(
+                for: memberRecordID(uid: context.uid, zoneID: context.zoneID)
+            )
+            let caller = try parseMember(callerRecord)
+            guard caller.active else { throw AppError.accessRevoked }
+            guard context.isOwner || caller.isAdmin else {
+                throw AppError.validation("Only a household admin can reverse rewards.")
+            }
+
+            let recID = adHocRewardRecordID(rewardId, zoneID: context.zoneID)
+            let record = try await context.database.record(for: recID)
+            let reward = try parseAdHocReward(record)
+            if reward.isReversed {
+                return try snapshotAfterCommit(saving: [record], deleting: [], context: context)
+            }
+
+            for attempt in 0..<3 {
+                let freshRecord = attempt == 0 ? record : try await context.database.record(for: recID)
+                let freshReward = try parseAdHocReward(freshRecord)
+                if freshReward.isReversed {
+                    return try snapshotAfterCommit(saving: [freshRecord], deleting: [], context: context)
+                }
+                let ledgerRecord = try await prepareOpenLedgerRecord(
+                    uid: freshReward.uid,
+                    week: freshReward.week,
+                    database: context.database,
+                    zoneID: context.zoneID
+                )
+                freshRecord["reversedAt"] = Date() as CKRecordValue
+                freshRecord["reversedByUid"] = context.uid as CKRecordValue
+                freshRecord["reversalReason"] = cleanReason as CKRecordValue?
+                do {
+                    let confirmed = try await saveRecords([freshRecord, ledgerRecord], in: context.database)
+                    return try snapshotAfterCommit(saving: confirmed, deleting: [], context: context)
+                } catch let ckError as CKError where attempt < 2 && isRetryableServerConflict(ckError) {
+                    continue
+                }
+            }
+            throw AppError.message("Could not reverse reward due to a simultaneous update. Please try again.")
+        } catch {
+            throw mapError(error)
+        }
+    }
+
+    private func isRetryableServerConflict(_ error: CKError) -> Bool {
+        if error.code == .serverRecordChanged { return true }
+        if error.code == .partialFailure, let partials = error.partialErrorsByItemID?.values {
+            return partials.contains { ($0 as? CKError)?.code == .serverRecordChanged }
+        }
+        return false
+    }
+
+    func preparePayout(uid: String, week: String, expectedMinor: Int) async throws -> HouseholdSnapshot {
+        try await transitionOpenWeekToPayout(
+            uid: uid,
+            week: week,
+            expectedMinor: expectedMinor,
+            markPaidImmediately: false,
+            paymentMethod: nil
+        )
+    }
+
+    func oneStepPay(
+        uid: String,
+        week: String,
+        expectedMinor: Int,
+        paymentMethod: PayoutMethodKind? = nil
+    ) async throws -> HouseholdSnapshot {
+        try await transitionOpenWeekToPayout(
+            uid: uid,
+            week: week,
+            expectedMinor: expectedMinor,
+            markPaidImmediately: true,
+            paymentMethod: paymentMethod
+        )
     }
 
     private func transitionOpenWeekToPayout(
         uid: String,
         week: String,
         expectedMinor: Int,
-        markPaidImmediately: Bool
+        markPaidImmediately: Bool,
+        paymentMethod: PayoutMethodKind?
     ) async throws -> HouseholdSnapshot {
         do {
             let context = try requireContext()
@@ -1158,7 +1676,8 @@ actor CloudKitBackend: HouseholdBackend {
             let weeks = RewardLedger.weeks(
                 submissions: snapshot.submissions,
                 payouts: snapshot.payouts,
-                deductions: snapshot.deductions
+                deductions: snapshot.deductions,
+                adHocRewards: snapshot.adHocRewards
             )
             guard let target = weeks.first(where: { $0.uid == uid && $0.week == week }) else {
                 throw AppError.validation("No rewards for this week.")
@@ -1171,6 +1690,9 @@ actor CloudKitBackend: HouseholdBackend {
             }
             guard target.pendingCount == 0, target.approvedMinor > 0 else {
                 throw AppError.validation("Resolve all pending submissions and confirm there is a balance to pay.")
+            }
+            if markPaidImmediately && target.payoutId != nil {
+                throw AppError.validation("This week is locked for payment. Refresh and confirm the locked payout instead.")
             }
             if !markPaidImmediately && target.payoutId != nil {
                 return snapshot
@@ -1188,11 +1710,13 @@ actor CloudKitBackend: HouseholdBackend {
                 record["paidAt"] = Date() as CKRecordValue
                 record["paidMinor"] = Int64(target.approvedMinor) as CKRecordValue
                 record["paidByUid"] = context.uid as CKRecordValue
+                record["paymentMethod"] = paymentMethod?.rawValue as CKRecordValue?
             } else {
                 record["state"] = "prepared" as CKRecordValue
                 record["paidAt"] = nil
                 record["paidMinor"] = nil
                 record["paidByUid"] = nil
+                record["paymentMethod"] = nil
             }
             record["touchNonce"] = UUID().uuidString as CKRecordValue
             let confirmed = try await saveRecords([record], in: context.database)
@@ -1202,7 +1726,13 @@ actor CloudKitBackend: HouseholdBackend {
         }
     }
 
-    func pay(uid: String, week: String, expectedMinor: Int, payoutId: String) async throws -> HouseholdSnapshot {
+    func pay(
+        uid: String,
+        week: String,
+        expectedMinor: Int,
+        payoutId: String,
+        paymentMethod: PayoutMethodKind? = nil
+    ) async throws -> HouseholdSnapshot {
         do {
             let context = try requireContext()
             guard context.isAdmin else {
@@ -1227,6 +1757,7 @@ actor CloudKitBackend: HouseholdBackend {
             record["paidAt"] = Date() as CKRecordValue
             record["paidMinor"] = Int64(lockedMinor) as CKRecordValue
             record["paidByUid"] = context.uid as CKRecordValue
+            record["paymentMethod"] = paymentMethod?.rawValue as CKRecordValue?
             record["touchNonce"] = UUID().uuidString as CKRecordValue
             let confirmed = try await saveRecords([record], in: context.database)
             return try snapshotAfterCommit(saving: confirmed, deleting: [], context: context)
@@ -1260,6 +1791,7 @@ actor CloudKitBackend: HouseholdBackend {
             record["payoutId"] = nil
             record["lockedMinor"] = nil
             record["paidByUid"] = nil
+            record["paymentMethod"] = nil
             record["touchNonce"] = UUID().uuidString as CKRecordValue
             let confirmed = try await saveRecords([record], in: context.database)
             return try snapshotAfterCommit(saving: confirmed, deleting: [], context: context)
@@ -1276,6 +1808,7 @@ actor CloudKitBackend: HouseholdBackend {
         let uid: String
         let isOwner: Bool
         let isAdmin: Bool
+        let contextToken: UUID
     }
 
     private func clearContext() {
@@ -1291,9 +1824,17 @@ actor CloudKitBackend: HouseholdBackend {
 
     private func requireContext() throws -> Context {
         guard let database = activeDatabase, let zoneID = activeZoneID, let uid = currentUID else {
-            throw AppError.validation("Create or join a household first.")
+            // Not a validation error: that would tell the submission form its earlier attempt was never saved.
+            throw AppError.message("Not connected to iCloud yet. Check your connection and try again.")
         }
-        return Context(database: database, zoneID: zoneID, uid: uid, isOwner: activeIsOwner, isAdmin: activeIsAdmin)
+        return Context(
+            database: database,
+            zoneID: zoneID,
+            uid: uid,
+            isOwner: activeIsOwner,
+            isAdmin: activeIsAdmin,
+            contextToken: cacheContextToken
+        )
     }
 
     private func registerSubscriptionBestEffort(in database: CKDatabase) {
@@ -1419,6 +1960,9 @@ actor CloudKitBackend: HouseholdBackend {
         let deductions = records
             .filter { $0.recordType == RecordType.deduction }
             .compactMap { try? parseDeduction($0) }
+        let adHocRewards = records
+            .filter { $0.recordType == RecordType.adHocReward }
+            .compactMap { try? parseAdHocReward($0) }
         return HouseholdSnapshot(
             uid: uid,
             household: household,
@@ -1428,7 +1972,8 @@ actor CloudKitBackend: HouseholdBackend {
             chores: chores,
             submissions: submissions,
             payouts: payouts,
-            deductions: deductions
+            deductions: deductions,
+            adHocRewards: adHocRewards
         )
     }
 
@@ -1613,6 +2158,9 @@ actor CloudKitBackend: HouseholdBackend {
         deleting deletedIDs: [CKRecord.ID],
         context: Context
     ) throws -> HouseholdSnapshot {
+        guard context.contextToken == cacheContextToken else {
+            throw AppError.accountChanged
+        }
         for record in confirmed {
             cachedRecords[record.recordID] = record
         }
@@ -1697,12 +2245,20 @@ actor CloudKitBackend: HouseholdBackend {
         CKRecord.ID(recordName: "sub_\(id)", zoneID: zoneID)
     }
 
+    private func submissionPhotoRecordID(_ id: String, zoneID: CKRecordZone.ID) -> CKRecord.ID {
+        CKRecord.ID(recordName: "photo_\(id)", zoneID: zoneID)
+    }
+
     private func payoutRecordID(uid: String, week: String, zoneID: CKRecordZone.ID) -> CKRecord.ID {
         CKRecord.ID(recordName: "payout_\(week)_\(uid)", zoneID: zoneID)
     }
 
     private func deductionRecordID(_ id: String, zoneID: CKRecordZone.ID) -> CKRecord.ID {
         CKRecord.ID(recordName: "deduction_\(id)", zoneID: zoneID)
+    }
+
+    private func adHocRewardRecordID(_ id: String, zoneID: CKRecordZone.ID) -> CKRecord.ID {
+        CKRecord.ID(recordName: "adhoc_\(id)", zoneID: zoneID)
     }
 
     private func stripPrefix(_ prefix: String, from recordName: String) -> String {
@@ -1724,7 +2280,8 @@ actor CloudKitBackend: HouseholdBackend {
             digits: Int(digits),
             timeZone: timeZone,
             createdAt: createdAt,
-            adminUid: record["adminUid"] as? String ?? ""
+            adminUid: record["adminUid"] as? String ?? "",
+            rules: HouseholdRules(json: record["rulesJson"] as? String)
         )
     }
 
@@ -1735,7 +2292,15 @@ actor CloudKitBackend: HouseholdBackend {
             throw AppError.message("Member data in iCloud is incomplete.")
         }
         let activeFlag = record["memberActive"] as? Int64
-        return Member(id: uid, displayName: displayName, role: role, active: activeFlag != 0)
+        return Member(
+            id: uid,
+            displayName: displayName,
+            role: role,
+            active: activeFlag != 0,
+            payoutMethod: PayoutMethodKind.decodeLenient(record["payoutMethod"] as? String),
+            payoutDestination: record["payoutDestination"] as? String,
+            payoutLabel: record["payoutLabel"] as? String
+        )
     }
 
     private func parseChore(_ record: CKRecord) throws -> Chore {
@@ -1752,7 +2317,8 @@ actor CloudKitBackend: HouseholdBackend {
             active: active != 0,
             details: record["details"] as? String,
             dailyLimit: (record["dailyLimit"] as? Int64).map(Int.init),
-            dailyLimitScope: scopeRaw.flatMap(DailyLimitScope.init(rawValue:)) ?? .perMember
+            dailyLimitScope: scopeRaw.flatMap(DailyLimitScope.init(rawValue:)) ?? .perMember,
+            shortTaskThresholdMinutes: (record["shortTaskThresholdMinutes"] as? Int64).map(Int.init)
         )
     }
 
@@ -1768,22 +2334,36 @@ actor CloudKitBackend: HouseholdBackend {
               let revision = record["revision"] as? Int64 else {
             throw AppError.message("Submission data in iCloud is incomplete.")
         }
+        let history: [ReviewRecord] = {
+            guard let raw = record["reviewHistoryJson"] as? String,
+                  let data = raw.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode([ReviewRecord].self, from: data) else {
+                return []
+            }
+            return decoded
+        }()
         return Submission(
             id: stripPrefix("sub_", from: record.recordID.recordName),
             uid: uid,
             choreId: choreId,
             title: title,
             amountMinor: Int(amountMinor),
+            originalAmountMinor: (record["originalAmountMinor"] as? Int64).map(Int.init),
             status: status,
             completedAt: completedAt,
+            submittedAt: record["submittedAt"] as? Date,
             week: week,
             revision: Int(revision),
             fingerprint: record["fingerprint"] as? String ?? "",
             rejectionReason: record["rejectionReason"] as? String,
+            adminComment: record["adminComment"] as? String,
+            reviewHistory: history,
             photosPurged: (record["photosPurged"] as? Int64 ?? 0) != 0,
             beforeCapturedAt: record["beforeCapturedAt"] as? Date,
             afterCapturedAt: record["afterCapturedAt"] as? Date,
-            reviewedByUid: record["reviewedByUid"] as? String
+            reviewedByUid: record["reviewedByUid"] as? String,
+            beforePhotoIds: record["beforePhotoIds"] as? [String] ?? [],
+            afterPhotoIds: record["afterPhotoIds"] as? [String] ?? []
         )
     }
 
@@ -1804,7 +2384,8 @@ actor CloudKitBackend: HouseholdBackend {
             lockedMinor: (record["lockedMinor"] as? Int64).map(Int.init),
             paidAt: paidAt,
             paidMinor: (record["paidMinor"] as? Int64).map(Int.init),
-            paidByUid: record["paidByUid"] as? String
+            paidByUid: record["paidByUid"] as? String,
+            paymentMethod: PayoutMethodKind.decodeLenient(record["paymentMethod"] as? String)
         )
     }
 
@@ -1824,6 +2405,28 @@ actor CloudKitBackend: HouseholdBackend {
             occurredAt: occurredAt,
             week: week,
             createdByUid: record["createdByUid"] as? String ?? ""
+        )
+    }
+
+    private func parseAdHocReward(_ record: CKRecord) throws -> AdHocReward {
+        guard let uid = record["uid"] as? String,
+              let reason = record["reason"] as? String,
+              let amountMinor = record["amountMinor"] as? Int64,
+              let occurredAt = record["occurredAt"] as? Date,
+              let week = record["week"] as? String else {
+            throw AppError.message("Ad-hoc reward data in iCloud is incomplete.")
+        }
+        return AdHocReward(
+            id: stripPrefix("adhoc_", from: record.recordID.recordName),
+            uid: uid,
+            reason: reason,
+            amountMinor: Int(amountMinor),
+            occurredAt: occurredAt,
+            week: week,
+            createdByUid: record["createdByUid"] as? String ?? "",
+            reversedAt: record["reversedAt"] as? Date,
+            reversedByUid: record["reversedByUid"] as? String,
+            reversalReason: record["reversalReason"] as? String
         )
     }
 

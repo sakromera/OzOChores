@@ -53,6 +53,7 @@ final class ChoresStore: ObservableObject {
     @Published private(set) var submissions: [Submission] = []
     @Published private(set) var weeks: [RewardWeek] = []
     @Published private(set) var deductions: [RewardDeduction] = []
+    @Published private(set) var adHocRewards: [AdHocReward] = []
     @Published private(set) var members: [Member] = []
     @Published private(set) var formerMembers: [Member] = []
     @Published private(set) var draftChoreIDs: Set<String> = []
@@ -63,6 +64,16 @@ final class ChoresStore: ObservableObject {
     @Published private(set) var syncError: String?
     @Published private(set) var pendingInvite: PendingInvite?
     @Published var inviteErrorBanner: String?
+
+    @Published var adminShortTaskThresholdMinutes: Int = ShortTaskThresholdSettings.adminDefaultMinutes {
+        didSet {
+            ShortTaskThresholdSettings.adminDefaultMinutes = adminShortTaskThresholdMinutes
+        }
+    }
+
+    /// The screen sending each chore right now. Sending carries on after its screen is closed, so another screen
+    /// for the same chore has to wait instead of changing or sending the draft at the same time.
+    @Published private(set) var sendingChores: [String: UUID] = [:]
 
     let backend: HouseholdBackend
     var supportsSharing: Bool { backend.supportsSharing }
@@ -350,7 +361,8 @@ final class ChoresStore: ObservableObject {
         amountMinor: Int,
         details: String? = nil,
         dailyLimit: Int? = nil,
-        dailyLimitScope: DailyLimitScope = .perMember
+        dailyLimitScope: DailyLimitScope = .perMember,
+        shortTaskThresholdMinutes: Int? = nil
     ) async throws {
         let token = sessionGeneration
         let snapshot = try await backend.saveChore(
@@ -360,7 +372,8 @@ final class ChoresStore: ObservableObject {
             amountMinor: amountMinor,
             details: details,
             dailyLimit: dailyLimit,
-            dailyLimitScope: dailyLimitScope
+            dailyLimitScope: dailyLimitScope,
+            shortTaskThresholdMinutes: shortTaskThresholdMinutes
         )
         guard sessionGeneration == token else { return }
         applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
@@ -380,6 +393,13 @@ final class ChoresStore: ObservableObject {
         applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
     }
 
+    func updateHouseholdRules(_ changes: [HouseholdRuleChange]) async throws {
+        let token = sessionGeneration
+        let snapshot = try await backend.updateHouseholdRules(changes)
+        guard sessionGeneration == token else { return }
+        applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
+    }
+
     func updateMemberRole(memberId: String, isAdmin: Bool) async throws {
         let token = sessionGeneration
         let snapshot = try await backend.updateMemberRole(memberId: memberId, isAdmin: isAdmin)
@@ -387,9 +407,77 @@ final class ChoresStore: ObservableObject {
         applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
     }
 
+    func updateMemberPayout(
+        memberId: String,
+        method: PayoutMethodKind?,
+        destination: String?,
+        label: String? = nil,
+        expectedPrevious: MemberPayoutSnapshot? = nil
+    ) async throws {
+        let token = sessionGeneration
+        let snapshot = try await backend.updateMemberPayout(
+            memberId: memberId,
+            method: method,
+            destination: destination,
+            label: label,
+            expectedPrevious: expectedPrevious
+        )
+        guard sessionGeneration == token else { return }
+        applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
+    }
+
     func removeMember(memberId: String) async throws {
         let token = sessionGeneration
         let snapshot = try await backend.removeMember(memberId: memberId)
+        guard sessionGeneration == token else { return }
+        applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
+    }
+
+    func uploadProofPhoto(
+        submissionId: String,
+        photoId: String,
+        side: PhotoSide,
+        capturedAt: Date,
+        data: Data
+    ) async throws {
+        try await backend.uploadProofPhoto(
+            submissionId: submissionId,
+            photoId: photoId,
+            side: side,
+            capturedAt: capturedAt,
+            data: data
+        )
+    }
+
+    func deleteStagedProofPhotos(photoIds: [String], submissionId: String) async {
+        await backend.deleteStagedProofPhotos(photoIds: photoIds, submissionId: submissionId)
+    }
+
+    func submitMulti(
+        submissionId: String,
+        choreId: String,
+        expectedMinor: Int,
+        before: [StagedProofPhoto],
+        after: [StagedProofPhoto]
+    ) async throws {
+        let token = sessionGeneration
+        let submittingUID = uid
+        let snapshot = try await backend.submitMulti(
+            submissionId: submissionId,
+            choreId: choreId,
+            expectedMinor: expectedMinor,
+            before: before,
+            after: after
+        )
+        if let submittingUID {
+            SubmissionDraftStore.shared.remove(uid: submittingUID, choreId: choreId)
+            _ = ProofPhotoCache.shared.storeSets(
+                uid: submittingUID,
+                submissionId: submissionId,
+                before: before.map(\.data),
+                after: after.map(\.data)
+            )
+        }
         guard sessionGeneration == token else { return }
         applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
     }
@@ -469,41 +557,84 @@ final class ChoresStore: ObservableObject {
         applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
     }
 
+    func addAdHocReward(
+        rewardId: String,
+        uid targetUID: String,
+        reason: String,
+        amountMinor: Int,
+        occurredAt: Date
+    ) async throws {
+        let token = sessionGeneration
+        let snapshot = try await backend.addAdHocReward(
+            rewardId: rewardId,
+            uid: targetUID,
+            reason: reason,
+            amountMinor: amountMinor,
+            occurredAt: occurredAt
+        )
+        guard sessionGeneration == token else { return }
+        applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
+    }
+
+    func reverseAdHocReward(rewardId: String, reason: String? = nil) async throws {
+        let token = sessionGeneration
+        let snapshot = try await backend.reverseAdHocReward(rewardId: rewardId, reason: reason)
+        guard sessionGeneration == token else { return }
+        applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
+    }
+
     func review(
         submissionId: String,
         status: SubmissionStatus,
         revision: Int,
-        rejectionReason: String? = nil
+        rejectionReason: String? = nil,
+        grantedAmountMinor: Int? = nil
     ) async throws {
         let token = sessionGeneration
         let snapshot = try await backend.review(
             submissionId: submissionId,
             status: status,
             revision: revision,
-            rejectionReason: rejectionReason
+            rejectionReason: rejectionReason,
+            grantedAmountMinor: grantedAmountMinor
         )
         guard sessionGeneration == token else { return }
         applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
     }
 
-    func proofImages(for submission: Submission) async throws -> (UIImage, UIImage) {
+    func proofImageSets(for submission: Submission) async throws -> (before: [UIImage], after: [UIImage]) {
         let cacheUID = uid ?? "default"
-        if let cached = ProofPhotoCache.shared.cachedImages(uid: cacheUID, submissionId: submission.id) {
+        let expectedBefore = max(1, submission.beforePhotoIds.count)
+        let expectedAfter = max(1, submission.afterPhotoIds.count)
+        if let cached = ProofPhotoCache.shared.cachedPhotoSets(
+            uid: cacheUID,
+            submissionId: submission.id,
+            expectedBeforeCount: expectedBefore,
+            expectedAfterCount: expectedAfter
+        ) {
             return cached
         }
-        let pair = try await backend.proof(submissionId: submission.id)
+        let sets = try await backend.proofSets(submissionId: submission.id)
         let decoded = try await Task.detached(priority: .userInitiated) {
-            guard let images = ProofPhotoCache.shared.store(
+            guard let images = ProofPhotoCache.shared.storeSets(
                 uid: cacheUID,
                 submissionId: submission.id,
-                before: pair.0,
-                after: pair.1
+                before: sets.before,
+                after: sets.after
             ) else {
-                throw AppError.message("One or both proof photos could not be opened.")
+                throw AppError.message("One or more proof photos could not be opened.")
             }
             return images
         }.value
         return decoded
+    }
+
+    func proofImages(for submission: Submission) async throws -> (UIImage, UIImage) {
+        let sets = try await proofImageSets(for: submission)
+        guard let firstBefore = sets.before.first, let firstAfter = sets.after.first else {
+            throw AppError.message("One or both proof photos could not be opened.")
+        }
+        return (firstBefore, firstAfter)
     }
 
     func preparePayout(uid targetUID: String, week: String, expectedMinor: Int) async throws {
@@ -513,16 +644,38 @@ final class ChoresStore: ObservableObject {
         applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
     }
 
-    func oneStepPay(uid targetUID: String, week: String, expectedMinor: Int) async throws {
+    func oneStepPay(
+        uid targetUID: String,
+        week: String,
+        expectedMinor: Int,
+        paymentMethod: PayoutMethodKind? = nil
+    ) async throws {
         let token = sessionGeneration
-        let snapshot = try await backend.oneStepPay(uid: targetUID, week: week, expectedMinor: expectedMinor)
+        let snapshot = try await backend.oneStepPay(
+            uid: targetUID,
+            week: week,
+            expectedMinor: expectedMinor,
+            paymentMethod: paymentMethod
+        )
         guard sessionGeneration == token else { return }
         applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
     }
 
-    func pay(uid targetUID: String, week: String, expectedMinor: Int, payoutId: String) async throws {
+    func pay(
+        uid targetUID: String,
+        week: String,
+        expectedMinor: Int,
+        payoutId: String,
+        paymentMethod: PayoutMethodKind? = nil
+    ) async throws {
         let token = sessionGeneration
-        let snapshot = try await backend.pay(uid: targetUID, week: week, expectedMinor: expectedMinor, payoutId: payoutId)
+        let snapshot = try await backend.pay(
+            uid: targetUID,
+            week: week,
+            expectedMinor: expectedMinor,
+            payoutId: payoutId,
+            paymentMethod: paymentMethod
+        )
         guard sessionGeneration == token else { return }
         applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
     }
@@ -532,6 +685,30 @@ final class ChoresStore: ObservableObject {
         let snapshot = try await backend.cancelPayout(uid: targetUID, week: week, payoutId: payoutId)
         guard sessionGeneration == token else { return }
         applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
+    }
+
+    func beginSending(choreID: String, from screenID: UUID) -> Bool {
+        guard sendingChores[choreID] == nil else { return false }
+        sendingChores[choreID] = screenID
+        return true
+    }
+
+    func endSending(choreID: String) {
+        sendingChores[choreID] = nil
+    }
+
+    /// If the reply confirming a sent chore gets lost, its draft stays behind, locked, and blocks the next submission.
+    /// Once iCloud shows the chore with exactly those photos, the draft has done its job.
+    private func removeSentDrafts(uid: String, submissions: [Submission]) {
+        for draft in SubmissionDraftStore.shared.drafts(uid: uid)
+        where draft.attemptedAmount != nil && sendingChores[draft.choreId] == nil {
+            let wasSent = submissions.contains {
+                $0.id == draft.submissionId
+                    && $0.beforePhotoIds == draft.beforePhotos.map(\.id)
+                    && $0.afterPhotoIds == draft.afterPhotos.map(\.id)
+            }
+            if wasSent { SubmissionDraftStore.shared.remove(uid: uid, choreId: draft.choreId) }
+        }
     }
 
     func refreshDrafts() {
@@ -555,8 +732,50 @@ final class ChoresStore: ObservableObject {
         return ownCount >= limit
     }
 
+    /// True when the signed-in member's reward week containing `date` is paid or being paid.
+    func isWeekLocked(containing date: Date, household: Household) -> Bool {
+        let week = household.week(containing: date)
+        return weeks.contains { $0.uid == uid && $0.week == week && $0.payoutId != nil }
+    }
+
+    /// Returns recent open calendar days (within unlocked weeks, newest first) where this chore has not hit its daily limit.
+    func openRecentDays(
+        for chore: Chore,
+        endingAt now: Date,
+        household: Household,
+        maxDays: Int = 7
+    ) -> [Date] {
+        let lockedWeeks = Set(weeks.filter { $0.uid == uid && $0.payoutId != nil }.map(\.week))
+        return household.recentOpenDays(endingAt: now, maxDays: maxDays, lockedWeeks: lockedWeeks).filter { day in
+            !isDailyLimitReached(for: chore, on: day, household: household)
+        }
+    }
+
     func name(for id: String) -> String {
         allMembersByID[id]?.displayName ?? members.first { $0.id == id }?.displayName ?? "Former member"
+    }
+
+    func memberRecord(for id: String) -> Member? {
+        allMembersByID[id] ?? members.first { $0.id == id }
+    }
+
+    /// Resolves the effective short-task warning threshold (in minutes) for a chore: per-chore override, or admin default (5 min).
+    func shortTaskThresholdMinutes(for choreId: String) -> Int {
+        if let chore = chores.first(where: { $0.id == choreId }) ?? archivedChores.first(where: { $0.id == choreId }),
+           let custom = chore.shortTaskThresholdMinutes {
+            return custom
+        }
+        return adminShortTaskThresholdMinutes
+    }
+
+    /// Admin-only short-task badge text (e.g. "Quick · 2 min") when duration is strictly below threshold; nil otherwise.
+    func shortTaskFlagText(for submission: Submission) -> String? {
+        let threshold = shortTaskThresholdMinutes(for: submission.choreId)
+        guard submission.isShortDuration(thresholdMinutes: threshold),
+              let durationText = submission.formattedDuration else {
+            return nil
+        }
+        return "Quick · \(durationText)"
     }
 
     private func applyDiscovery(_ result: DiscoveryResult, version: UInt64) {
@@ -650,10 +869,16 @@ final class ChoresStore: ObservableObject {
             ? memberDeductions
             : memberDeductions.filter { $0.uid == snapshot.uid }
         deductions = visibleDeductions.sorted { $0.occurredAt > $1.occurredAt }
+        let memberAdHoc = snapshot.adHocRewards.filter { ownerUID.isEmpty || $0.uid != ownerUID }
+        let visibleAdHoc = snapshot.member.isAdmin
+            ? memberAdHoc
+            : memberAdHoc.filter { $0.uid == snapshot.uid }
+        adHocRewards = visibleAdHoc.sorted { $0.occurredAt > $1.occurredAt }
         weeks = RewardLedger.weeks(
             submissions: visibleSubmissions,
             payouts: visiblePayouts,
-            deductions: visibleDeductions
+            deductions: visibleDeductions,
+            adHocRewards: visibleAdHoc
         )
 
         if snapshot.member.isAdmin {
@@ -668,6 +893,7 @@ final class ChoresStore: ObservableObject {
             formerMembers = []
         }
 
+        removeSentDrafts(uid: snapshot.uid, submissions: snapshot.submissions)
         refreshDrafts()
         if backend.supportsSharing {
             let pendingCount = submissions.filter { $0.status == .pending }.count
@@ -700,6 +926,7 @@ final class ChoresStore: ObservableObject {
         submissions = []
         weeks = []
         deductions = []
+        adHocRewards = []
         members = []
         formerMembers = []
         allMembersByID = [:]

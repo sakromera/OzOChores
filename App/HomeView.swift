@@ -14,15 +14,17 @@ struct HomeView: View {
     let member: Member
     @Binding var selectedTab: MainTab
     @Binding var selectedRewardMemberID: String?
+    var navigationResetToken: UUID = UUID()
     let onOpenSettings: () -> Void
 
     @State private var addingChore = false
     @State private var showingMarketplace = false
-    @State private var showingDeductionSheet = false
+    @State private var showingAdjustmentSheet = false
     @State private var inviteOperation = OperationStatus()
     @State private var linkInviteSession: LinkInviteSession?
     @State private var shareSession: ShareSession?
     @State private var pendingOpenManageSharing = false
+    @State private var activeInviteToken = UUID()
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
@@ -34,6 +36,7 @@ struct HomeView: View {
             }
         }
         .navigationTitle(household.name)
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button("Settings", systemImage: "gearshape", action: onOpenSettings)
@@ -41,26 +44,31 @@ struct HomeView: View {
         }
         .sheet(isPresented: $addingChore) {
             NavigationStack { ChoreEditor(household: household, chore: nil) }
+                .environment(\.insideMainTabBar, false)
         }
         .sheet(isPresented: $showingMarketplace) {
             ChoreMarketplaceView(household: household) {
                 selectedTab = .chores
             }
+            .environment(\.insideMainTabBar, false)
             .environmentObject(store)
         }
-        .sheet(isPresented: $showingDeductionSheet) {
+        .sheet(isPresented: $showingAdjustmentSheet) {
             NavigationStack {
-                RecordDeductionSheet(
+                RewardAdjustmentSheet(
                     household: household,
                     initialMemberID: selectedRewardMemberID
                 )
             }
+            .environment(\.insideMainTabBar, false)
         }
         .sheet(item: $linkInviteSession, onDismiss: {
             if pendingOpenManageSharing {
                 pendingOpenManageSharing = false
+                let inviteToken = activeInviteToken
                 inviteOperation.run {
                     let (share, container) = try await store.fetchOrCreateShare()
+                    guard activeInviteToken == inviteToken else { return }
                     shareSession = ShareSession(share: share, container: container)
                 }
             }
@@ -87,6 +95,16 @@ struct HomeView: View {
                 }
             )
         }
+        .onChange(of: navigationResetToken) { _, _ in
+            activeInviteToken = UUID()
+            addingChore = false
+            showingMarketplace = false
+            showingAdjustmentSheet = false
+            linkInviteSession = nil
+            shareSession = nil
+            pendingOpenManageSharing = false
+            inviteOperation.error = nil
+        }
     }
 
     // MARK: - Admin Home
@@ -100,7 +118,12 @@ struct HomeView: View {
     private var rewardMembersForAdmin: [Member] {
         var result = activeEarningMembers
         var seen = Set(result.map(\.id))
-        let historyUIDs = Set(store.weeks.map(\.uid) + store.submissions.map(\.uid) + store.deductions.map(\.uid))
+        let historyUIDs = Set(
+            store.weeks.map(\.uid)
+            + store.submissions.map(\.uid)
+            + store.deductions.map(\.uid)
+            + store.adHocRewards.map(\.uid)
+        )
         for historyUID in historyUIDs where !seen.contains(historyUID) && historyUID != household.adminUid && historyUID != store.uid {
             seen.insert(historyUID)
             let base = store.name(for: historyUID)
@@ -123,7 +146,7 @@ struct HomeView: View {
         }
         let familyThisWeek = memberSummaries.reduce(0) { $0 + $1.1.thisWeekMinor }
         let familyReadyToPay = memberSummaries.reduce(0) { $0 + $1.1.readyToPayMinor }
-        let familyDeductedThisWeek = memberSummaries.reduce(0) { $0 + ($1.2?.deductedMinor ?? 0) }
+        let familyDeductedThisWeek = memberSummaries.reduce(0) { $0 + ($1.2?.totalDeductedMinor ?? 0) }
         let recentItems = recentFamilyActivity()
 
         List {
@@ -136,7 +159,8 @@ struct HomeView: View {
                             SubmissionRow(
                                 household: household,
                                 submission: submission,
-                                memberName: store.name(for: submission.uid)
+                                memberName: store.name(for: submission.uid),
+                                shortTaskFlagText: store.shortTaskFlagText(for: submission)
                             )
                         }
                     }
@@ -221,12 +245,12 @@ struct HomeView: View {
 
                     if !activeEarningMembers.isEmpty {
                         QuickActionTile(
-                            title: "Record Deduction",
-                            subtitle: "Misbehavior penalty",
-                            systemImage: "minus.circle.fill",
-                            tint: .red
+                            title: "Bonus / Deduction",
+                            subtitle: "Reward or penalty",
+                            systemImage: "plusminus.circle.fill",
+                            tint: themeManager.theme.positive
                         ) {
-                            showingDeductionSheet = true
+                            showingAdjustmentSheet = true
                         }
                     } else {
                         QuickActionTile(
@@ -397,7 +421,8 @@ struct HomeView: View {
                                 SubmissionRow(
                                     household: household,
                                     submission: submission,
-                                    memberName: store.name(for: submission.uid)
+                                    memberName: store.name(for: submission.uid),
+                                    shortTaskFlagText: store.shortTaskFlagText(for: submission)
                                 )
                             }
                         case .deduction(let deduction):
@@ -405,6 +430,20 @@ struct HomeView: View {
                                 household: household,
                                 deduction: deduction,
                                 memberName: store.name(for: deduction.uid)
+                            )
+                        case .adHocReward(let reward):
+                            AdHocRewardActivityRow(
+                                household: household,
+                                reward: reward,
+                                memberName: store.name(for: reward.uid),
+                                givenByName: reward.createdByUid.isEmpty ? nil : store.name(for: reward.createdByUid)
+                            )
+                        case .adHocReversal(let reward):
+                            AdHocRewardReversalRow(
+                                household: household,
+                                reward: reward,
+                                memberName: store.name(for: reward.uid),
+                                reversedByName: reward.reversedByUid.map { store.name(for: $0) }
                             )
                         }
                     }
@@ -428,23 +467,32 @@ struct HomeView: View {
     private func adminMemberSubtitle(uid: String, currentWeek: String, thisWeek: RewardWeek?) -> String {
         let approved = store.submissions.filter { $0.uid == uid && $0.week == currentWeek && $0.status == .approved }.count
         let pending = thisWeek?.pendingCount ?? 0
-        let deducted = thisWeek?.deductedMinor ?? 0
+        let bonuses = thisWeek?.bonusMinor ?? 0
+        let deducted = thisWeek?.totalDeductedMinor ?? 0
         var parts: [String] = []
         parts.append("\(approved) approved")
         if pending > 0 { parts.append("\(pending) pending") }
+        if bonuses > 0 { parts.append(household.signedMoney(bonuses)) }
         if deducted > 0 { parts.append("-\(household.money(deducted))") }
         return parts.joined(separator: " · ")
     }
 
     private func recentFamilyActivity() -> [HomeActivityItem] {
         let subs = store.submissions.map(HomeActivityItem.submission)
+        let adHoc = store.adHocRewards.flatMap { reward -> [HomeActivityItem] in
+            var rows: [HomeActivityItem] = [.adHocReward(reward)]
+            if reward.isReversed { rows.append(.adHocReversal(reward)) }
+            return rows
+        }
         let deds = store.deductions.map(HomeActivityItem.deduction)
-        return (subs + deds).sorted { $0.date > $1.date }
+        return (subs + adHoc + deds).sorted { $0.date > $1.date }
     }
 
     private func launchInviteSheet() {
+        let inviteToken = activeInviteToken
         inviteOperation.run {
             let (url, _, _) = try await store.fetchOrCreateLinkShare()
+            guard activeInviteToken == inviteToken else { return }
             linkInviteSession = LinkInviteSession(url: url)
         }
     }
@@ -457,7 +505,8 @@ struct HomeView: View {
         let thisWeek = myWeeks.first { $0.week == currentWeek }
         let earned = thisWeek?.approvedMinor ?? 0
         let pending = thisWeek?.pendingMinor ?? 0
-        let deducted = thisWeek?.deductedMinor ?? 0
+        let bonuses = thisWeek?.bonusMinor ?? 0
+        let deducted = thisWeek?.totalDeductedMinor ?? 0
         let doneCount = store.submissions.filter {
             $0.uid == store.uid && $0.week == currentWeek && $0.status == .approved
         }.count
@@ -465,7 +514,6 @@ struct HomeView: View {
 
         let draftChores = store.chores.filter {
             store.draftChoreIDs.contains($0.id)
-                && !store.isDailyLimitReached(for: $0, on: now, household: household)
         }
         let lockedWeeks = Set(myWeeks.filter { $0.payoutId != nil }.map(\.week))
         let actionableRejected = store.submissions.filter {
@@ -487,6 +535,7 @@ struct HomeView: View {
                             weekLabel: household.weekRangeLabel(for: currentWeek),
                             earnedText: household.money(earned),
                             pendingText: household.money(pending),
+                            adHocText: bonuses > 0 ? household.signedMoney(bonuses) : nil,
                             deductedText: deducted > 0 ? household.money(deducted) : nil,
                             approvedCount: doneCount,
                             pendingCount: pendingCount
@@ -600,7 +649,7 @@ struct HomeView: View {
 
             Section("My activity") {
                 if myActivity.isEmpty {
-                    Text("Chores you submit and any weekly deductions will show up here.")
+                    Text("Chores you submit, ad-hoc rewards, and weekly deductions will show up here.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 } else {
@@ -616,6 +665,20 @@ struct HomeView: View {
                                     memberName: nil
                                 )
                             }
+                        case .adHocReward(let reward):
+                            AdHocRewardActivityRow(
+                                household: household,
+                                reward: reward,
+                                memberName: nil,
+                                givenByName: reward.createdByUid.isEmpty ? nil : store.name(for: reward.createdByUid)
+                            )
+                        case .adHocReversal(let reward):
+                            AdHocRewardReversalRow(
+                                household: household,
+                                reward: reward,
+                                memberName: nil,
+                                reversedByName: reward.reversedByUid.map { store.name(for: $0) }
+                            )
                         case .deduction(let deduction):
                             DeductionActivityRow(
                                 household: household,
@@ -646,20 +709,31 @@ struct HomeView: View {
         let subs = store.submissions
             .filter { $0.uid == store.uid }
             .map(HomeActivityItem.submission)
+        let adHoc = store.adHocRewards
+            .filter { $0.uid == store.uid }
+            .flatMap { reward -> [HomeActivityItem] in
+                var rows: [HomeActivityItem] = [.adHocReward(reward)]
+                if reward.isReversed { rows.append(.adHocReversal(reward)) }
+                return rows
+            }
         let deds = store.deductions
             .filter { $0.uid == store.uid }
             .map(HomeActivityItem.deduction)
-        return (subs + deds).sorted { $0.date > $1.date }
+        return (subs + adHoc + deds).sorted { $0.date > $1.date }
     }
 }
 
 private enum HomeActivityItem: Identifiable {
     case submission(Submission)
+    case adHocReward(AdHocReward)
+    case adHocReversal(AdHocReward)
     case deduction(RewardDeduction)
 
     var id: String {
         switch self {
         case .submission(let s): "sub-\(s.id)"
+        case .adHocReward(let r): "adhoc-\(r.id)"
+        case .adHocReversal(let r): "adhoc-rev-\(r.id)"
         case .deduction(let d): "ded-\(d.id)"
         }
     }
@@ -667,6 +741,8 @@ private enum HomeActivityItem: Identifiable {
     var date: Date {
         switch self {
         case .submission(let s): s.completedAt
+        case .adHocReward(let r): r.occurredAt
+        case .adHocReversal(let r): r.reversedAt ?? r.occurredAt
         case .deduction(let d): d.occurredAt
         }
     }
@@ -674,6 +750,8 @@ private enum HomeActivityItem: Identifiable {
     var week: String {
         switch self {
         case .submission(let s): s.week
+        case .adHocReward(let r): r.week
+        case .adHocReversal(let r): r.week
         case .deduction(let d): d.week
         }
     }
@@ -809,6 +887,7 @@ private struct MemberActivityHistoryView: View {
         case pending = "Pending"
         case approved = "Approved"
         case rejected = "Rejected"
+        case adHoc = "Bonuses"
         case deductions = "Deductions"
         var id: String { rawValue }
     }
@@ -821,7 +900,7 @@ private struct MemberActivityHistoryView: View {
 
     var body: some View {
         let submissions: [Submission] = {
-            guard filter != .deductions else { return [] }
+            guard filter != .deductions && filter != .adHoc else { return [] }
             return store.submissions.filter { submission in
                 guard submission.uid == store.uid else { return false }
                 switch filter {
@@ -829,15 +908,32 @@ private struct MemberActivityHistoryView: View {
                 case .pending: return submission.status == .pending
                 case .approved: return submission.status == .approved
                 case .rejected: return submission.status == .rejected
-                case .deductions: return false
+                case .adHoc, .deductions: return false
                 }
             }
         }()
+        let adHoc: [AdHocReward] = {
+            switch filter {
+            case .all:
+                return store.adHocRewards.filter { $0.uid == store.uid }
+            case .adHoc:
+                return store.adHocRewards.filter { $0.uid == store.uid && $0.amountMinor > 0 }
+            case .deductions:
+                return store.adHocRewards.filter { $0.uid == store.uid && $0.amountMinor < 0 }
+            case .pending, .approved, .rejected:
+                return []
+            }
+        }()
+        let adHocItems: [HomeActivityItem] = adHoc.flatMap { reward -> [HomeActivityItem] in
+            var rows: [HomeActivityItem] = [.adHocReward(reward)]
+            if reward.isReversed { rows.append(.adHocReversal(reward)) }
+            return rows
+        }
         let deductions: [RewardDeduction] = {
             guard filter == .all || filter == .deductions else { return [] }
             return store.deductions.filter { $0.uid == store.uid }
         }()
-        let items = (submissions.map(HomeActivityItem.submission) + deductions.map(HomeActivityItem.deduction))
+        let items = (submissions.map(HomeActivityItem.submission) + adHocItems + deductions.map(HomeActivityItem.deduction))
             .sorted { $0.date > $1.date }
         let grouped = Dictionary(grouping: items, by: \.week)
         let sortedWeeks = grouped.keys.sorted(by: >)
@@ -876,6 +972,20 @@ private struct MemberActivityHistoryView: View {
                                         memberName: nil
                                     )
                                 }
+                            case .adHocReward(let reward):
+                                AdHocRewardActivityRow(
+                                    household: household,
+                                    reward: reward,
+                                    memberName: nil,
+                                    givenByName: reward.createdByUid.isEmpty ? nil : store.name(for: reward.createdByUid)
+                                )
+                            case .adHocReversal(let reward):
+                                AdHocRewardReversalRow(
+                                    household: household,
+                                    reward: reward,
+                                    memberName: nil,
+                                    reversedByName: reward.reversedByUid.map { store.name(for: $0) }
+                                )
                             case .deduction(let deduction):
                                 DeductionActivityRow(
                                     household: household,
