@@ -86,14 +86,35 @@ final class FamilyFlowTests: XCTestCase {
         reward.tap()
         reward.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 6) + "3.75")
         app.buttons["Save"].tap()
-        app.buttons["Add 9 chores"].tap()
+
+        // Add one of their own, which can't reuse a suggested name.
+        let addOwn = app.buttons["Add your own chore"]
+        for _ in 0..<6 where !(addOwn.exists && addOwn.isHittable) { app.swipeUp(velocity: .slow) }
+        addOwn.tap()
+        let ownName = app.textFields["Chore name"]
+        XCTAssertTrue(ownName.waitForExistence(timeout: 10))
+        enter("Walk the dog", in: ownName, app: app)
+        enter("4.25", in: app.textFields.matching(NSPredicate(format: "placeholderValue BEGINSWITH 'Reward'")).firstMatch, app: app)
+        app.buttons["Save"].tap()
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'already in your chores'")).firstMatch.waitForExistence(timeout: 5))
+        enter(" at night", in: ownName, app: app)
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Once a day for'")).firstMatch.tap()
+        app.buttons["Each member"].tap()
+        app.buttons["Save"].tap()
+        XCTAssertTrue(ownName.waitForNonExistence(timeout: 10))
+        app.buttons["Add 10 chores"].tap()
 
         XCTAssertTrue(begin.waitForNonExistence(timeout: 10))
         app.tabBars.buttons["Chores"].tap()
         let walk = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Walk the Dog' AND label CONTAINS '3.75'")).firstMatch
-        XCTAssertTrue(app.staticTexts["Active chores (9)"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Active chores (10)"].waitForExistence(timeout: 10))
         for _ in 0..<4 where !walk.exists { app.swipeUp() }
         XCTAssertTrue(walk.exists)
+        let own = app.buttons.matching(NSPredicate(
+            format: "label CONTAINS 'Walk the dog at night' AND label CONTAINS '4.25' AND label CONTAINS 'Each'"
+        )).firstMatch
+        for _ in 0..<3 where !own.exists { app.swipeUp() }
+        XCTAssertTrue(own.exists)
 
         // The Marketplace uses the budget from the setup, and canceling another one doesn't change it.
         let marketplace = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Chore Marketplace'")).firstMatch

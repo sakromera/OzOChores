@@ -123,8 +123,9 @@ final class ChoresStore: ObservableObject {
 
     private func handleAccountChangedNotification() async {
         // Only tear down the UI if the signed-in iCloud account actually changed or signed out.
+        // Without an answer, refresh() works out whether they signed out or iCloud is only unavailable for a moment.
         let liveUID = await backend.currentAccountUID()
-        if case .ready = session, let currentUID = uid, liveUID == currentUID {
+        if case .ready = session, let currentUID = uid, liveUID == nil || liveUID == currentUID {
             await refresh()
             return
         }
@@ -201,6 +202,12 @@ final class ChoresStore: ObservableObject {
         let token = sessionGeneration
         let version = allocateVersion()
         if isOfflineCache {
+            // Never leave one account's household on screen for another.
+            if let liveUID = await backend.currentAccountUID(), liveUID != uid {
+                guard sessionGeneration == token else { return }
+                await reloadSession()
+                return
+            }
             // Reconnect silently in the background without tearing down cached UI or in-progress forms.
             do {
                 let result = try await backend.discover()
@@ -223,7 +230,7 @@ final class ChoresStore: ObservableObject {
             guard sessionGeneration == token else { return }
             if let currentUID = uid {
                 HouseholdCacheStore.shared.remove(uid: currentUID)
-                // The answers exist nowhere else, and iCloud also reports an account change when it's briefly unavailable.
+                // The answers exist nowhere else, and are still right if this account signs in again.
                 if error.isAccessRevoked { ChoreSetupStore.shared.remove(uid: currentUID) }
                 ProofPhotoCache.shared.clearAll(uid: currentUID)
             }
@@ -388,16 +395,20 @@ final class ChoresStore: ObservableObject {
         applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
     }
 
-    /// Adds the chores that aren't in the household's list yet, all or none. Fails if the household was switched meanwhile.
-    func addChores(_ chores: [Chore], to household: Household) async throws {
+    /// Adds the chores that aren't in the household's list yet, all or none. Fails if the household was switched meanwhile,
+    /// or if one of the admin's `own` chores has a name that's taken, since skipping it would lose what they wrote.
+    func addChores(_ chores: [Chore], own: Set<String> = [], to household: Household) async throws {
         // Another admin may have added some by hand since the last sync, which only their names can tell.
         await refresh()
         guard isCurrent(household) else { throw AppError.accountChanged }
         guard syncError == nil else {
             throw AppError.message("Couldn’t check your family’s chores in iCloud. Check your connection and try again.")
         }
-        let new = chores.filter { chore in
-            !(self.chores + archivedChores).contains { $0.id == chore.id || $0.title.isSameChoreName(as: chore.title) }
+        let existing = self.chores + archivedChores
+        let new = chores.filter { chore in !existing.contains { $0.id == chore.id } }
+            .filter { chore in own.contains(chore.id) || !existing.contains { $0.title.isSameChoreName(as: chore.title) } }
+        if let taken = new.first(where: { chore in existing.contains { $0.title.isSameChoreName(as: chore.title) } }) {
+            throw AppError.validation("Your family already has a chore called “\(taken.title)”. Untick yours to add the rest.")
         }
         guard !new.isEmpty else { return }
         let token = sessionGeneration

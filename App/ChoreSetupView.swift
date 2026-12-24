@@ -21,6 +21,9 @@ struct ChoreSetupView: View {
     @State private var selected: Set<String> = []
     @State private var customRates: [String: Int] = [:]
     @State private var editing: ChoreSuggestion?
+    /// Chores the admin wrote themselves, saved together with the rest.
+    @State private var ownChores: [ChoreTemplate] = []
+    @State private var addingOwn = false
     @State private var operation = OperationStatus()
     @FocusState private var typingAmount: Bool
 
@@ -47,7 +50,7 @@ struct ChoreSetupView: View {
                     .toolbar { cancelButton }
                 }
         }
-        .interactiveDismissDisabled(!path.isEmpty)
+        .interactiveDismissDisabled(!path.isEmpty || !ownChores.isEmpty)
         .onChange(of: household) { old, new in
             // These answers were about the other household.
             if !old.isSameHousehold(as: new) { dismiss() }
@@ -56,6 +59,13 @@ struct ChoreSetupView: View {
             ChoreRateEditor(household: household, template: suggestion.template, minor: rate(for: suggestion.template)) {
                 customRates[suggestion.id] = $0
                 selected.insert(suggestion.id)
+            }
+        }
+        .sheet(isPresented: $addingOwn) {
+            OwnChoreEditor(household: household, takenNames: takenNames) { template, minor in
+                ownChores.append(template)
+                customRates[template.id] = minor
+                selected.insert(template.id)
             }
         }
     }
@@ -233,7 +243,8 @@ struct ChoreSetupView: View {
     private func showReview(_ current: ChoreSetupAnswers) {
         answers = current
         if reviewed?.ages != current.ages || reviewed?.home != current.home {
-            selected = Set(suggestions.filter { $0.isPick && $0.status == .new }.map(\.id))
+            let picks = suggestions.filter { $0.isPick && $0.status == .new }.map(\.id)
+            selected = selected.intersection(ownChores.map(\.id)).union(picks)
         }
         reviewed = current
         operation.error = nil
@@ -242,8 +253,15 @@ struct ChoreSetupView: View {
 
     // MARK: - Review
 
+    /// Without those the admin already wrote themselves, which new answers can bring up later.
     private var suggestions: [ChoreSuggestion] {
         ChoreSuggester.suggestions(for: answers, in: household, existing: store.chores + store.archivedChores)
+            .filter { suggestion in !ownChores.contains { $0.title.isSameChoreName(as: suggestion.template.title) } }
+    }
+
+    /// Chores with a name that's already in the list are skipped when saving, so the admin has to pick another one.
+    private var takenNames: [String] {
+        (store.chores + store.archivedChores).map(\.title) + suggestions.map(\.template.title) + ownChores.map(\.title)
     }
 
     private func rate(for template: ChoreTemplate) -> Int {
@@ -255,7 +273,8 @@ struct ChoreSetupView: View {
         let picks = suggestions.filter { $0.isPick && $0.status == .new }
         let ideas = suggestions.filter { !$0.isPick && $0.status == .new }
         let added = suggestions.filter { $0.status == .added }
-        let toAdd = (picks + ideas).filter { selected.contains($0.id) }
+        let own = ownChores.map { ChoreSuggestion(template: $0, reason: "Your own chore", status: .new, isPick: false) }
+        let toAdd = (picks + own + ideas).filter { selected.contains($0.id) }
         return List {
             Section {
                 if picks.isEmpty {
@@ -270,6 +289,11 @@ struct ChoreSetupView: View {
                 if !picks.isEmpty {
                     Text("Untick anything you don’t want, and tap a reward to change it. Ages are a guide: any child can submit any chore.")
                 }
+            }
+            Section {
+                ForEach(own) { row($0) }
+                Button("Add your own chore", systemImage: "plus") { addingOwn = true }
+                    .disabled(operation.busy)
             }
             if !ideas.isEmpty {
                 Section {
@@ -337,6 +361,7 @@ struct ChoreSetupView: View {
 
     /// The answers also set the Marketplace's suggestions and rewards, so they're worth saving on their own.
     private func finish(adding templates: [ChoreTemplate]) {
+        let own = Set(ownChores.map { $0.choreID(in: household) })
         let chores = templates.map { template in
             Chore(
                 id: template.choreID(in: household),
@@ -350,7 +375,7 @@ struct ChoreSetupView: View {
         }
         operation.run {
             if !chores.isEmpty {
-                try await store.addChores(chores, to: household)
+                try await store.addChores(chores, own: own, to: household)
             }
             store.saveChoreSetup(answers, household: household)
             dismiss()
@@ -406,6 +431,86 @@ struct ChoreSetupView: View {
                 .accessibilityHint("Changes the reward")
         }
         .disabled(operation.busy)
+    }
+}
+
+private struct OwnChoreEditor: View {
+    @EnvironmentObject private var themeManager: ThemeManager
+    @Environment(\.dismiss) private var dismiss
+    let household: Household
+    let takenNames: [String]
+    let onSave: (ChoreTemplate, Int) -> Void
+    @State private var name = ""
+    @State private var amount = ""
+    @State private var instructions = ""
+    @State private var scope = DailyLimitScope.household
+    @State private var problem: String?
+    @FocusState private var nameFocused: Bool
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Chore name", text: $name)
+                        .focused($nameFocused)
+                    HStack {
+                        Text(household.currency)
+                            .foregroundStyle(.secondary)
+                            .font(.subheadline.weight(.medium))
+                        TextField("Reward (\(household.currency))", text: $amount)
+                            .keyboardType(.decimalPad)
+                    }
+                    if let problem {
+                        Text(problem).font(.footnote).foregroundStyle(.red)
+                    }
+                }
+                Section {
+                    TextField("What “done” looks like (optional)", text: $instructions, axis: .vertical)
+                        .lineLimit(2...4)
+                    Picker("Once a day for", selection: $scope) {
+                        ForEach(DailyLimitScope.allCases.reversed(), id: \.self) { Text($0.title).tag($0) }
+                    }
+                } footer: {
+                    Text("You can change everything about it later in Chores.")
+                }
+            }
+            .themedListBackground(themeManager.theme)
+            .keyboardDoneToolbar()
+            .navigationTitle("Your own chore")
+            .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(!(name + amount + instructions).isEmpty)
+            .onAppear { nameFocused = true }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("Save", action: save) }
+            }
+        }
+    }
+
+    private func save() {
+        do {
+            let title = try DomainValidation.text(name, label: "Chore name")
+            guard !takenNames.contains(where: { $0.isSameChoreName(as: title) }) else {
+                throw AppError.validation("“\(title)” is already in your chores or suggestions. Try another name.")
+            }
+            let details = try DomainValidation.optionalText(instructions, label: "Instructions") ?? ""
+            let minor = try household.minorUnits(amount)
+            onSave(
+                ChoreTemplate(
+                    id: UUID().uuidString,
+                    title: title,
+                    category: .home,
+                    instructions: details,
+                    effort: .small,
+                    dailyLimit: 1,
+                    dailyLimitScope: scope
+                ),
+                minor
+            )
+            dismiss()
+        } catch {
+            problem = error.localizedDescription
+        }
     }
 }
 

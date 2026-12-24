@@ -40,7 +40,7 @@ final class ChoreSetupTests: XCTestCase {
     }
 
     func testPicksStayBalancedForEveryAgeAndHome() {
-        let homes: [Set<HomeFeature>] = [[], [.dishwasher], Set(HomeFeature.allCases), [.dog, .cat, .fish, .bird, .garden, .balcony], [.dog, .fish, .dishwasher]]
+        let homes: [Set<HomeFeature>] = [[], [.dishwasher], Set(HomeFeature.allCases), [.dog, .cat, .fish, .bird, .garden, .balcony], [.dog, .fish, .dishwasher], [.playroom, .boardGames]]
         let ages: [Set<AgeGroup>] = [[], [.little], [.young], [.teen], [.little, .teen], Set(AgeGroup.allCases)]
         for home in homes {
             for age in ages {
@@ -55,6 +55,7 @@ final class ChoreSetupTests: XCTestCase {
                 XCTAssertFalse(ids.isSuperset(of: ["kitchen-dinner-cleanup", "kitchen-load-dishwasher"]), label)
                 XCTAssertFalse(ids.isSuperset(of: ["kitchen-dinner-cleanup", "kitchen-wipe-table"]), label)
                 XCTAssertFalse(ids.isSuperset(of: ["living-sofa-tidy", "home-vacuum-living"]), label)
+                XCTAssertFalse(ids.isSuperset(of: ["living-put-toys-away", "living-board-games"]), label)
                 XCTAssertFalse(ids.contains("yard-mow-lawn"), label)
             }
         }
@@ -65,6 +66,16 @@ final class ChoreSetupTests: XCTestCase {
         let ids = Set(picks(ChoreSetupAnswers(ages: [.young, .preteen, .teen], home: home)).map(\.id))
         XCTAssertTrue(ids.contains("pets-feed-water"))
         XCTAssertTrue(ids.contains("bedroom-make-bed"))
+    }
+
+    func testSmallerChoresDoNotReplaceTheMainOnes() {
+        let busy: Set<HomeFeature> = [.dog, .dishwasher, .washingMachine, .schoolWork, .music, .garden, .stairs]
+        let ids = Set(picks(ChoreSetupAnswers(ages: [.young, .preteen], home: busy)).map(\.id))
+        XCTAssertTrue(ids.isSuperset(of: ["study-homework", "study-practice-music"]))
+        let play = Set(picks(ChoreSetupAnswers(ages: [.young], home: [.playroom, .boardGames])).map(\.id))
+        XCTAssertTrue(play.contains("living-tidy-playroom"))
+        let games = Set(picks(ChoreSetupAnswers(ages: [.young], home: [.boardGames])).map(\.id))
+        XCTAssertTrue(games.contains("living-put-toys-away"))
     }
 
     func testIdeasAPickAlreadyCoversComeLast() throws {
@@ -89,6 +100,23 @@ final class ChoreSetupTests: XCTestCase {
 
     private func savedID(_ id: String) -> String {
         ChoreMarketplaceCatalog.all.first { $0.id == id }!.choreID(in: home1)
+    }
+
+    func testEveryAnswerSuggestsAChoreAndHasAnIcon() {
+        for feature in HomeFeature.allCases {
+            XCTAssertNotNil(UIImage(systemName: feature.symbol), feature.rawValue)
+            // A dryer only replaces a chore.
+            guard feature != .dryer else { continue }
+            let suggestions = ChoreSuggester.suggestions(
+                for: ChoreSetupAnswers(ages: [.teen], home: [feature]), in: home1, existing: []
+            )
+            XCTAssertTrue(suggestions.contains { $0.reason == feature.reason }, feature.rawValue)
+        }
+    }
+
+    func testRiskyChoresAreNeverTicked() {
+        let picks = picks(ChoreSetupAnswers(ages: [.teen], home: [.garden, .garage, .homeGym, .music]))
+        XCTAssertTrue(Set(picks.map(\.id)).isDisjoint(with: ["yard-mow-lawn", "home-tidy-garage", "home-wipe-gym", "living-dust-instruments"]))
     }
 
     func testRunningSetupAgainFindsRenamedHandAddedAndArchivedChores() {
@@ -199,8 +227,15 @@ final class ChoreSetupTests: XCTestCase {
         await assertThrows { try await store.addChores([plants], to: household) }
         XCTAssertEqual(store.chores.count, 2)
         backend.refreshInterceptor = nil
-        try await store.addChores([plants], to: household)
-        XCTAssertEqual(store.chores.count, 3)
+
+        // A chore the admin wrote is never dropped quietly because of its name, and sending it twice is fine.
+        let ownDog = Chore(id: "own-1", title: "walk the dog", amountMinor: 700, active: true)
+        await assertThrows { try await store.addChores([plants, ownDog], own: [ownDog.id], to: household) }
+        XCTAssertEqual(store.chores.count, 2)
+        let own = Chore(id: "own-2", title: "Walk at night", amountMinor: 700, active: true)
+        try await store.addChores([plants, own], own: [own.id], to: household)
+        try await store.addChores([plants, own], own: [own.id], to: household)
+        XCTAssertEqual(store.chores.count, 4)
     }
 
     func testFailedBatchReportsWhatStoppedIt() {

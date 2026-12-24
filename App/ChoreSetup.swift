@@ -23,16 +23,16 @@ enum AgeGroup: Int, CaseIterable, Codable, Comparable, Identifiable, Sendable {
 
 /// Ordered by how much a family needs its chores done, which decides what gets picked first.
 enum HomeFeature: String, CaseIterable, Codable, Identifiable, Sendable {
-    case dog, cat, fish, bird, otherPet, plants
-    case dishwasher, washingMachine, dryer, car
-    case schoolWork, music
-    case garden, balcony, stairs, diningRoom, familyRoom, guestBathroom, guestRoom, formalLiving
+    case dog, cat, smallPet, chickens, fish, bird, otherPet, plants
+    case dishwasher, washingMachine, dryer, compost, car
+    case schoolWork, music, sportsGear, bikes, crafts, boardGames, trampoline
+    case playroom, garden, balcony, stairs, diningRoom, familyRoom, garage, homeGym, guestBathroom, guestRoom, formalLiving
 
     enum Group: String, CaseIterable, Identifiable {
         case spaces = "Spaces"
         case equipment = "Equipment"
         case livingThings = "Pets & plants"
-        case habits = "Kids’ routines"
+        case activities = "Kids’ activities"
 
         var id: String { rawValue }
         var features: [HomeFeature] { HomeFeature.allCases.filter { $0.group == self } }
@@ -42,10 +42,11 @@ enum HomeFeature: String, CaseIterable, Codable, Identifiable, Sendable {
 
     var group: Group {
         switch self {
-        case .diningRoom, .familyRoom, .formalLiving, .guestRoom, .guestBathroom, .stairs, .balcony, .garden: .spaces
-        case .dishwasher, .washingMachine, .dryer, .car: .equipment
-        case .dog, .cat, .fish, .bird, .otherPet, .plants: .livingThings
-        case .schoolWork, .music: .habits
+        case .playroom, .garden, .balcony, .stairs, .diningRoom, .familyRoom, .garage, .homeGym,
+             .guestBathroom, .guestRoom, .formalLiving: .spaces
+        case .dishwasher, .washingMachine, .dryer, .compost, .car: .equipment
+        case .dog, .cat, .smallPet, .chickens, .fish, .bird, .otherPet, .plants: .livingThings
+        case .schoolWork, .music, .sportsGear, .bikes, .crafts, .boardGames, .trampoline: .activities
         }
     }
 
@@ -71,6 +72,17 @@ enum HomeFeature: String, CaseIterable, Codable, Identifiable, Sendable {
         case .plants: "Indoor plants"
         case .schoolWork: "School work"
         case .music: "Music practice"
+        case .smallPet: "Rabbit or hamster"
+        case .chickens: "Chickens"
+        case .compost: "Compost bin"
+        case .sportsGear: "Sports gear"
+        case .bikes: "Bikes or scooters"
+        case .crafts: "Arts & crafts"
+        case .boardGames: "Board games or puzzles"
+        case .trampoline: "Trampoline"
+        case .playroom: "Playroom"
+        case .garage: "Garage"
+        case .homeGym: "Home gym"
         }
     }
 
@@ -96,15 +108,26 @@ enum HomeFeature: String, CaseIterable, Codable, Identifiable, Sendable {
         case .plants: "leaf.fill"
         case .schoolWork: "book.fill"
         case .music: "music.note"
+        case .smallPet: "hare.fill"
+        case .chickens: "oval.portrait.fill"
+        case .compost: "arrow.3.trianglepath"
+        case .sportsGear: "soccerball"
+        case .bikes: "bicycle"
+        case .crafts: "paintpalette.fill"
+        case .boardGames: "puzzlepiece.fill"
+        case .trampoline: "figure.jumprope"
+        case .playroom: "teddybear.fill"
+        case .garage: "door.garage.closed"
+        case .homeGym: "dumbbell.fill"
         }
     }
 
     /// Why a chore that needs this was suggested.
     var reason: String {
         switch self {
-        case .plants, .fish, .stairs: "You have \(title.lowercased())"
+        case .plants, .fish, .stairs, .chickens, .sportsGear, .bikes, .boardGames: "You have \(title.lowercased())"
         case .otherPet: "You have a pet"
-        case .schoolWork, .music: "You picked \(title.lowercased())"
+        case .schoolWork, .music, .crafts: "You picked \(title.lowercased())"
         default: "You have a \(title.lowercased())"
         }
     }
@@ -228,17 +251,22 @@ enum ChoreSuggester {
         ["kitchen-dinner-cleanup", "kitchen-wipe-table"],
         ["bedroom-tidy-room", "bedroom-organize-desk"],
         ["living-put-toys-away", "living-sofa-tidy"],
+        ["living-put-toys-away", "living-tidy-playroom", "living-board-games"],
         ["living-sofa-tidy", "home-vacuum-living"],
         ["bathroom-tidy-counter", "home-clean-bathroom-sink"],
         ["home-organize-entryway", "home-clean-shoe-rack"],
         ["kitchen-take-out-trash", "home-empty-all-trash", "bathroom-floor-trash"],
+        ["kitchen-take-out-trash", "home-sort-recycling"],
     ]
 
-    /// Left for a parent to choose, because of the risk of injury.
-    private static let neverPicked: Set<String> = ["yard-mow-lawn"]
+    /// Left for a parent to choose: a child could get hurt, music practice might not mean there's an instrument, and
+    /// sorting games would keep out the bigger tidying chores that include it.
+    private static let neverPicked: Set<String> = [
+        "yard-mow-lawn", "home-tidy-garage", "home-wipe-gym", "living-dust-instruments", "living-board-games",
+    ]
 
-    /// Everything that suits the home: picks, then other ideas, then ideas a pick already covers. Picks don't depend on `existing`, so running the setup again with the
-    /// same answers has nothing more to add.
+    /// Everything that suits the home: picks, then other ideas, then ideas a pick already covers. Picks don't depend on
+    /// `existing`, so running the setup again with the same answers has nothing more to add.
     static func suggestions(for answers: ChoreSetupAnswers, in household: Household, existing: [Chore]) -> [ChoreSuggestion] {
         let suitable = ranked(for: answers)
         let picks = Set(picks(from: suitable, answers: answers).map(\.id))

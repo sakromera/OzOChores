@@ -203,6 +203,16 @@ enum ChoreMarketplaceCatalog {
             dailyLimit: 1,
             minimumAge: .preteen
         ),
+        ChoreTemplate(
+            id: "kitchen-compost-scraps",
+            title: "Take Food Scraps to Compost",
+            category: .kitchen,
+            instructions: "Empty the kitchen scraps tub into the compost bin, close the lid, rinse the tub, and wash your hands.",
+            effort: .small,
+            dailyLimit: 1,
+            minimumAge: .young,
+            needs: [.compost]
+        ),
         // Living & Dining
         ChoreTemplate(
             id: "living-sofa-tidy",
@@ -221,6 +231,34 @@ enum ChoreMarketplaceCatalog {
             dailyLimit: 1,
             dailyLimitScope: .perMember,
             maximumAge: .young
+        ),
+        ChoreTemplate(
+            id: "living-tidy-playroom",
+            title: "Tidy Playroom",
+            category: .living,
+            instructions: "Sort toys into their boxes, put books and games on the shelves, and clear the floor.",
+            effort: .medium,
+            dailyLimit: 1,
+            needs: [.playroom]
+        ),
+        ChoreTemplate(
+            id: "living-board-games",
+            title: "Sort Board Games & Puzzles",
+            category: .living,
+            instructions: "Check every box has its pieces, put the lids on, and stack the games neatly on the shelf.",
+            effort: .small,
+            dailyLimit: 1,
+            minimumAge: .young,
+            needs: [.boardGames]
+        ),
+        ChoreTemplate(
+            id: "living-bookshelves",
+            title: "Dust & Straighten Bookshelves",
+            category: .living,
+            instructions: "Dust the shelves you can reach from the floor and stand the books up in neat rows.",
+            effort: .small,
+            dailyLimit: 1,
+            minimumAge: .young
         ),
         ChoreTemplate(
             id: "living-coffee-table",
@@ -522,6 +560,55 @@ enum ChoreMarketplaceCatalog {
             minimumAge: .preteen,
             needs: [.car]
         ),
+        ChoreTemplate(
+            id: "home-park-bikes",
+            title: "Park & Wipe Bikes",
+            category: .home,
+            instructions: "Park bikes and scooters in their place, wipe off mud with a damp cloth, and hang up the helmets.",
+            effort: .small,
+            dailyLimit: 1,
+            minimumAge: .young,
+            needs: [.bikes]
+        ),
+        ChoreTemplate(
+            id: "home-sports-gear",
+            title: "Sort Sports Gear",
+            category: .home,
+            instructions: "Empty sports bags, put dirty kit in the laundry, and put balls, shoes, and gear back in their place.",
+            effort: .small,
+            dailyLimit: 1,
+            minimumAge: .young,
+            needs: [.sportsGear]
+        ),
+        ChoreTemplate(
+            id: "home-sort-recycling",
+            title: "Sort Recycling",
+            category: .home,
+            instructions: "Put paper, plastic, and cans in the right bins and flatten boxes. Leave broken glass for an adult.",
+            effort: .small,
+            dailyLimit: 1,
+            minimumAge: .young
+        ),
+        ChoreTemplate(
+            id: "home-wipe-gym",
+            title: "Wipe Down Home Gym",
+            category: .home,
+            instructions: "With every machine switched off, wipe mats and handles and roll up the mats. Leave heavy weights for an adult.",
+            effort: .small,
+            dailyLimit: 1,
+            minimumAge: .preteen,
+            needs: [.homeGym]
+        ),
+        ChoreTemplate(
+            id: "home-tidy-garage",
+            title: "Tidy & Sweep Garage",
+            category: .home,
+            instructions: "Stack boxes, clear a path, and sweep the floor. Leave tools, paint, and chemicals for an adult.",
+            effort: .large,
+            dailyLimit: 1,
+            minimumAge: .teen,
+            needs: [.garage]
+        ),
         // Laundry
         ChoreTemplate(
             id: "laundry-collect-hampers",
@@ -610,6 +697,36 @@ enum ChoreMarketplaceCatalog {
             needs: [.cat, .otherPet, .dog]
         ),
         ChoreTemplate(
+            id: "pets-feed-small",
+            title: "Feed Rabbit or Hamster",
+            category: .petsAndYard,
+            instructions: "Clear out old food, fill the food bowl and water bottle, and wash your hands with soap.",
+            effort: .small,
+            dailyLimit: 2,
+            minimumAge: .young,
+            needs: [.smallPet]
+        ),
+        ChoreTemplate(
+            id: "pets-small-cage",
+            title: "Clean Rabbit or Hamster Cage",
+            category: .petsAndYard,
+            instructions: "Move your pet somewhere safe, change the bedding, wipe the cage, refill the water, and wash your hands.",
+            effort: .medium,
+            dailyLimit: 1,
+            minimumAge: .preteen,
+            needs: [.smallPet]
+        ),
+        ChoreTemplate(
+            id: "pets-feed-chickens",
+            title: "Feed Chickens & Collect Eggs",
+            category: .petsAndYard,
+            instructions: "Fill the feeder and water, collect the eggs gently, close the gate, and wash your hands.",
+            effort: .small,
+            dailyLimit: 2,
+            minimumAge: .young,
+            needs: [.chickens]
+        ),
+        ChoreTemplate(
             id: "pets-fish-tank",
             title: "Feed Fish & Wipe Tank Glass",
             category: .petsAndYard,
@@ -623,7 +740,7 @@ enum ChoreMarketplaceCatalog {
             id: "pets-bird-cage",
             title: "Clean Bird Cage",
             category: .petsAndYard,
-            instructions: "Change the cage liner, rinse and refill the water and food cups, and sweep up around the cage.",
+            instructions: "Change the cage liner, rinse and refill the water and food cups, sweep up around the cage, and wash your hands.",
             effort: .medium,
             dailyLimit: 1,
             minimumAge: .preteen,
@@ -658,6 +775,16 @@ enum ChoreMarketplaceCatalog {
             dailyLimit: 1,
             minimumAge: .young,
             needs: [.garden]
+        ),
+        ChoreTemplate(
+            id: "yard-trampoline",
+            title: "Sweep & Clear Trampoline",
+            category: .petsAndYard,
+            instructions: "With nobody on it, brush leaves off the trampoline and pick up shoes and toys around it.",
+            effort: .small,
+            dailyLimit: 1,
+            minimumAge: .young,
+            needs: [.trampoline]
         ),
         ChoreTemplate(
             id: "yard-mow-lawn",
@@ -704,6 +831,16 @@ enum ChoreMarketplaceCatalog {
             needs: [.music]
         ),
         ChoreTemplate(
+            id: "study-craft-table",
+            title: "Clean Up Craft Table",
+            category: .study,
+            instructions: "Put lids on paints and glue, throw away scraps, put supplies back, and wipe the table.",
+            effort: .small,
+            dailyLimit: 1,
+            minimumAge: .young,
+            needs: [.crafts]
+        ),
+        ChoreTemplate(
             id: "study-pack-school-bag",
             title: "Pack School Bag & Uniform",
             category: .study,
@@ -713,6 +850,27 @@ enum ChoreMarketplaceCatalog {
             dailyLimitScope: .perMember,
             minimumAge: .young,
             needs: [.schoolWork]
+        ),
+        // After the main study chores, because a feature's first chores are suggested first.
+        ChoreTemplate(
+            id: "kitchen-lunch-boxes",
+            title: "Wash Lunch Boxes & Water Bottles",
+            category: .kitchen,
+            instructions: "Empty lunch boxes and water bottles, wash them with warm soapy water, and leave them open to dry.",
+            effort: .small,
+            dailyLimit: 1,
+            minimumAge: .young,
+            needs: [.schoolWork]
+        ),
+        ChoreTemplate(
+            id: "living-dust-instruments",
+            title: "Dust Piano & Instruments",
+            category: .living,
+            instructions: "Wipe the outside of the piano and instruments with a soft dry cloth and put sheet music away.",
+            effort: .small,
+            dailyLimit: 1,
+            minimumAge: .young,
+            needs: [.music]
         ),
     ]
 }

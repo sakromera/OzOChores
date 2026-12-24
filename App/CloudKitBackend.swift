@@ -236,12 +236,9 @@ actor CloudKitBackend: HouseholdBackend {
             case .restricted:
                 clearContext()
                 return .iCloudUnavailable("iCloud is restricted on this iPhone. Check Screen Time or device settings.")
-            case .temporarilyUnavailable:
-                clearContext()
-                return .iCloudUnavailable("iCloud is temporarily unavailable. Check your connection and try again.")
-            case .couldNotDetermine:
-                clearContext()
-                return .iCloudUnavailable("Could not verify your iCloud account. Check your connection and try again.")
+            case .temporarilyUnavailable, .couldNotDetermine:
+                // Thrown like being offline, so a household that's already on screen stays there.
+                throw AppError.message("iCloud is temporarily unavailable. Check your connection and try again.")
             @unknown default:
                 clearContext()
                 return .iCloudUnavailable("iCloud is currently unavailable on this iPhone.")
@@ -320,8 +317,13 @@ actor CloudKitBackend: HouseholdBackend {
     func refresh() async throws -> HouseholdSnapshot {
         do {
             let context = try requireContext()
-            let status = try await container.accountStatus()
-            guard status == .available else {
+            switch try await container.accountStatus() {
+            case .available:
+                break
+            case .temporarilyUnavailable, .couldNotDetermine:
+                // Not a sign of another account, so the household and anything being typed stay on screen.
+                throw AppError.message("iCloud is temporarily unavailable. Check your connection and try again.")
+            default:
                 throw AppError.accountChanged
             }
             let liveUID = try await container.userRecordID().recordName
