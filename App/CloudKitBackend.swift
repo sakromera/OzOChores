@@ -94,6 +94,8 @@ protocol HouseholdBackend: AnyObject, Sendable {
         dailyLimitScope: DailyLimitScope,
         shortTaskThresholdMinutes: Int?
     ) async throws -> HouseholdSnapshot
+    /// Adds every chore or none. Chores whose ID already exists are left exactly as they are, so it is safe to repeat.
+    func addChores(_ chores: [Chore]) async throws -> HouseholdSnapshot
     func archiveChore(choreId: String) async throws -> HouseholdSnapshot
     func restoreChore(choreId: String) async throws -> HouseholdSnapshot
     func updateHouseholdRules(_ changes: [HouseholdRuleChange]) async throws -> HouseholdSnapshot
@@ -651,21 +653,16 @@ actor CloudKitBackend: HouseholdBackend {
         dailyLimitScope: DailyLimitScope,
         shortTaskThresholdMinutes: Int? = nil
     ) async throws -> HouseholdSnapshot {
-        let cleanTitle = try DomainValidation.text(title, label: "Chore name")
-        let cleanDetails = try DomainValidation.optionalText(details, label: "Instructions", max: 200)
-        if let dailyLimit {
-            guard (1...20).contains(dailyLimit) else {
-                throw AppError.validation("Daily limit must be between 1 and 20.")
-            }
-        }
-        if let shortTaskThresholdMinutes {
-            guard (0...60).contains(shortTaskThresholdMinutes) else {
-                throw AppError.validation("Short-task flag threshold must be between 0 and 60 minutes.")
-            }
-        }
-        guard (1...DomainValidation.maxChoreMinor).contains(amountMinor) else {
-            throw AppError.validation("Enter a reward greater than zero and within the allowed limit.")
-        }
+        let clean = try DomainValidation.chore(Chore(
+            id: choreId,
+            title: title,
+            amountMinor: amountMinor,
+            active: true,
+            details: details,
+            dailyLimit: dailyLimit,
+            dailyLimitScope: dailyLimitScope,
+            shortTaskThresholdMinutes: shortTaskThresholdMinutes
+        ))
         do {
             let context = try requireContext()
             guard context.isAdmin else {
@@ -683,15 +680,67 @@ actor CloudKitBackend: HouseholdBackend {
             } else {
                 record = try await context.database.record(for: recordID)
             }
-            record["title"] = cleanTitle as CKRecordValue
-            record["amountMinor"] = Int64(amountMinor) as CKRecordValue
-            record["details"] = cleanDetails as CKRecordValue?
-            record["dailyLimit"] = dailyLimit.map(Int64.init) as CKRecordValue?
-            record["dailyLimitScope"] = dailyLimitScope.rawValue as CKRecordValue
-            record["shortTaskThresholdMinutes"] = shortTaskThresholdMinutes.map(Int64.init) as CKRecordValue?
-            record["assignedToUid"] = nil
+            fill(record, with: clean)
             let confirmed = try await saveRecords([record], in: context.database)
             return try snapshotAfterCommit(saving: confirmed, deleting: [], context: context)
+        } catch {
+            throw mapError(error)
+        }
+    }
+
+    private func fill(_ record: CKRecord, with chore: Chore) {
+        record["title"] = chore.title as CKRecordValue
+        record["amountMinor"] = Int64(chore.amountMinor) as CKRecordValue
+        record["details"] = chore.details as CKRecordValue?
+        record["dailyLimit"] = chore.dailyLimit.map(Int64.init) as CKRecordValue?
+        record["dailyLimitScope"] = chore.dailyLimitScope.rawValue as CKRecordValue
+        record["shortTaskThresholdMinutes"] = chore.shortTaskThresholdMinutes.map(Int64.init) as CKRecordValue?
+        record["assignedToUid"] = nil
+    }
+
+    func addChores(_ chores: [Chore]) async throws -> HouseholdSnapshot {
+        let clean = try chores.map(DomainValidation.chore)
+        do {
+            let context = try requireContext()
+            for attempt in 0..<3 {
+                let caller = try parseMember(try await context.database.record(
+                    for: memberRecordID(uid: context.uid, zoneID: context.zoneID)
+                ))
+                guard caller.active else { throw AppError.accessRevoked }
+                guard context.isOwner || caller.isAdmin else {
+                    throw AppError.validation("Only a household admin can manage chores.")
+                }
+                // Already there means an earlier try reached iCloud, or another admin added it first.
+                var existing: [CKRecord] = []
+                var new: [CKRecord] = []
+                let found = try await context.database.records(for: clean.map { choreRecordID($0.id, zoneID: context.zoneID) })
+                for chore in clean {
+                    let recordID = choreRecordID(chore.id, zoneID: context.zoneID)
+                    switch found[recordID] {
+                    case .success(let record):
+                        existing.append(record)
+                    case .failure(let error as CKError) where error.code == .unknownItem:
+                        let record = CKRecord(recordType: RecordType.chore, recordID: recordID)
+                        record["active"] = Int64(1) as CKRecordValue
+                        fill(record, with: chore)
+                        new.append(record)
+                    case .failure(let error):
+                        throw error
+                    case nil:
+                        throw AppError.message("Could not check your chores in iCloud. Please try again.")
+                    }
+                }
+                guard context.contextToken == cacheContextToken else { throw AppError.accountChanged }
+                do {
+                    let confirmed = new.isEmpty ? [] : try await saveRecords(new, in: context.database)
+                    // A sync during the save may already have brought in newer copies of the existing ones.
+                    let unseen = existing.filter { cachedRecords[$0.recordID] == nil }
+                    return try snapshotAfterCommit(saving: unseen + confirmed, deleting: [], context: context)
+                } catch let ckError as CKError where attempt < 2 && isRetryableServerConflict(ckError) {
+                    continue
+                }
+            }
+            throw AppError.message("Another admin is adding chores. Please try again.")
         } catch {
             throw mapError(error)
         }
@@ -2366,6 +2415,11 @@ actor CloudKitBackend: HouseholdBackend {
         try await modifyRecords(saving: records, deleting: [], in: database)
     }
 
+    /// When one record stops a batch, the others only report that the batch failed. This is the one that says why.
+    static func cause(of failures: [Error]) -> Error? {
+        failures.first { ($0 as? CKError)?.code != .batchRequestFailed } ?? failures.first
+    }
+
     private func modifyRecords(
         saving records: [CKRecord],
         deleting deleteIDs: [CKRecord.ID],
@@ -2378,19 +2432,21 @@ actor CloudKitBackend: HouseholdBackend {
             atomically: true
         )
         var confirmed: [CKRecord] = []
+        var failures: [Error] = []
         for (_, result) in saveResults {
             switch result {
             case .success(let saved):
                 confirmed.append(saved)
             case .failure(let error):
-                throw error
+                failures.append(error)
             }
         }
         for (_, result) in deleteResults {
             if case .failure(let error) = result {
-                throw error
+                failures.append(error)
             }
         }
+        if let error = Self.cause(of: failures) { throw error }
         return confirmed
     }
 
@@ -2702,8 +2758,8 @@ actor CloudKitBackend: HouseholdBackend {
         case .zoneNotFound, .userDeletedZone:
             return AppError.message("This household is no longer available in iCloud.")
         case .partialFailure:
-            if let partials = ckError.partialErrorsByItemID?.values.first {
-                return mapError(partials)
+            if let cause = Self.cause(of: Array(ckError.partialErrorsByItemID?.values ?? [:].values)) {
+                return mapError(cause)
             }
             return AppError.message("Could not sync with iCloud. Please try again.")
         default:

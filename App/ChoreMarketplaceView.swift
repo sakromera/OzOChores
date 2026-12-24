@@ -53,6 +53,13 @@ struct ChoreTemplate: Identifiable, Equatable, Sendable {
     let effort: EffortTier
     let dailyLimit: Int?
     let dailyLimitScope: DailyLimitScope
+    let minimumAge: AgeGroup
+    /// Only suggested when someone in the family is this young.
+    let maximumAge: AgeGroup?
+    /// Suggested when the home has any of these. Empty suits every home.
+    let needs: [HomeFeature]
+    /// Not suggested when the home has this, because it does the same job.
+    let replacedBy: HomeFeature?
 
     init(
         id: String,
@@ -61,7 +68,11 @@ struct ChoreTemplate: Identifiable, Equatable, Sendable {
         instructions: String,
         effort: EffortTier,
         dailyLimit: Int?,
-        dailyLimitScope: DailyLimitScope = .household
+        dailyLimitScope: DailyLimitScope = .household,
+        minimumAge: AgeGroup = .little,
+        maximumAge: AgeGroup? = nil,
+        needs: [HomeFeature] = [],
+        replacedBy: HomeFeature? = nil
     ) {
         self.id = id
         self.title = title
@@ -70,39 +81,10 @@ struct ChoreTemplate: Identifiable, Equatable, Sendable {
         self.effort = effort
         self.dailyLimit = dailyLimit
         self.dailyLimitScope = dailyLimitScope
-    }
-
-    /// Computes a sensible suggested reward in minor units adapted to the household's currency.
-    func suggestedMinor(for household: Household) -> Int {
-        let baseMajor: Int
-        switch household.currency.uppercased() {
-        case "EGP", "INR", "TRY", "MXN", "ZAR", "PHP", "THB":
-            baseMajor = switch effort {
-            case .small: 20
-            case .medium: 50
-            case .large: 100
-            }
-        case "JPY", "KRW":
-            baseMajor = switch effort {
-            case .small: 200
-            case .medium: 500
-            case .large: 1000
-            }
-        case "SAR", "AED", "QAR":
-            baseMajor = switch effort {
-            case .small: 5
-            case .medium: 15
-            case .large: 25
-            }
-        default:
-            baseMajor = switch effort {
-            case .small: 2
-            case .medium: 5
-            case .large: 10
-            }
-        }
-        let multiplier = (0..<household.digits).reduce(1) { acc, _ in acc * 10 }
-        return min(baseMajor * multiplier, DomainValidation.maxChoreMinor)
+        self.minimumAge = minimumAge
+        self.maximumAge = maximumAge
+        self.needs = needs
+        self.replacedBy = replacedBy
     }
 }
 
@@ -115,7 +97,9 @@ enum ChoreMarketplaceCatalog {
             category: .kitchen,
             instructions: "Clear the table, rinse dishes, load the dishwasher, and wipe down counters.",
             effort: .medium,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .preteen,
+            needs: [.dishwasher]
         ),
         ChoreTemplate(
             id: "kitchen-load-dishwasher",
@@ -123,7 +107,9 @@ enum ChoreMarketplaceCatalog {
             category: .kitchen,
             instructions: "Rinse all plates, cups, and utensils in the sink and load them neatly.",
             effort: .small,
-            dailyLimit: 2
+            dailyLimit: 2,
+            minimumAge: .young,
+            needs: [.dishwasher]
         ),
         ChoreTemplate(
             id: "kitchen-unload-dishwasher",
@@ -131,7 +117,29 @@ enum ChoreMarketplaceCatalog {
             category: .kitchen,
             instructions: "Put away all clean dishes, glasses, and cutlery in their proper cabinets.",
             effort: .small,
-            dailyLimit: 2
+            dailyLimit: 2,
+            minimumAge: .young,
+            needs: [.dishwasher]
+        ),
+        ChoreTemplate(
+            id: "kitchen-hand-wash-dishes",
+            title: "Wash Dishes by Hand",
+            category: .kitchen,
+            instructions: "Wash, rinse, and rack all plates, cups, and pots, then wipe the sink clean.",
+            effort: .medium,
+            dailyLimit: 2,
+            minimumAge: .preteen,
+            replacedBy: .dishwasher
+        ),
+        ChoreTemplate(
+            id: "kitchen-dry-dishes",
+            title: "Dry & Put Away Dishes",
+            category: .kitchen,
+            instructions: "Dry clean dishes, glasses, and cutlery, and put them in their proper cabinets.",
+            effort: .small,
+            dailyLimit: 2,
+            minimumAge: .young,
+            replacedBy: .dishwasher
         ),
         ChoreTemplate(
             id: "kitchen-take-out-trash",
@@ -139,7 +147,8 @@ enum ChoreMarketplaceCatalog {
             category: .kitchen,
             instructions: "Tie up full bags, take them to the outdoor bins, and put in a fresh liner.",
             effort: .small,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .young
         ),
         ChoreTemplate(
             id: "kitchen-sweep-mop",
@@ -147,7 +156,8 @@ enum ChoreMarketplaceCatalog {
             category: .kitchen,
             instructions: "Sweep under the table and cabinets, then mop until the floor is clean.",
             effort: .large,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .preteen
         ),
         ChoreTemplate(
             id: "kitchen-wipe-table",
@@ -163,7 +173,8 @@ enum ChoreMarketplaceCatalog {
             category: .kitchen,
             instructions: "Clear clutter off the counters, wipe down the stovetop and backsplash, and rinse the sink clean.",
             effort: .medium,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .preteen
         ),
         ChoreTemplate(
             id: "kitchen-organize-pantry",
@@ -171,7 +182,8 @@ enum ChoreMarketplaceCatalog {
             category: .kitchen,
             instructions: "Line up snacks, jars, and boxes neatly, toss empty packaging, and wipe down the shelves.",
             effort: .medium,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .young
         ),
         ChoreTemplate(
             id: "kitchen-clean-microwave",
@@ -179,7 +191,8 @@ enum ChoreMarketplaceCatalog {
             category: .kitchen,
             instructions: "Wipe inside the microwave and turntable, plus wipe down the toaster and coffee station.",
             effort: .small,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .preteen
         ),
         ChoreTemplate(
             id: "kitchen-tidy-fridge",
@@ -187,7 +200,8 @@ enum ChoreMarketplaceCatalog {
             category: .kitchen,
             instructions: "Discard expired items, wipe sticky shelves and door bins, and line up bottles and containers neatly.",
             effort: .large,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .preteen
         ),
         // Living & Dining
         ChoreTemplate(
@@ -199,12 +213,23 @@ enum ChoreMarketplaceCatalog {
             dailyLimit: 2
         ),
         ChoreTemplate(
+            id: "living-put-toys-away",
+            title: "Put Toys Away",
+            category: .living,
+            instructions: "Put every toy, game, and puzzle back in its box or shelf so the floor is clear.",
+            effort: .small,
+            dailyLimit: 1,
+            dailyLimitScope: .perMember,
+            maximumAge: .young
+        ),
+        ChoreTemplate(
             id: "living-coffee-table",
             title: "Clear & Wipe Coffee Table",
             category: .living,
             instructions: "Return mugs and plates to the kitchen, wipe down the coffee table, and align remotes and coasters neatly.",
             effort: .small,
-            dailyLimit: 2
+            dailyLimit: 2,
+            minimumAge: .young
         ),
         ChoreTemplate(
             id: "home-vacuum-living",
@@ -212,7 +237,8 @@ enum ChoreMarketplaceCatalog {
             category: .living,
             instructions: "Straighten cushions, move light items aside, and vacuum the living room floor and rug thoroughly.",
             effort: .medium,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .preteen
         ),
         ChoreTemplate(
             id: "home-dust-surfaces",
@@ -220,7 +246,8 @@ enum ChoreMarketplaceCatalog {
             category: .living,
             instructions: "Dust shelves, TV console, side tables, and windowsills with a microfiber cloth.",
             effort: .medium,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .young
         ),
         ChoreTemplate(
             id: "living-family-room-tidy",
@@ -228,7 +255,9 @@ enum ChoreMarketplaceCatalog {
             category: .living,
             instructions: "Put away games, books, and cups, straighten seating and cushions, and tidy the family room.",
             effort: .medium,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .young,
+            needs: [.familyRoom]
         ),
         ChoreTemplate(
             id: "living-family-room-vacuum",
@@ -236,7 +265,9 @@ enum ChoreMarketplaceCatalog {
             category: .living,
             instructions: "Clear items off the floor and vacuum carpets, rugs, and corners in the family room.",
             effort: .medium,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .preteen,
+            needs: [.familyRoom]
         ),
         ChoreTemplate(
             id: "living-formal-room-tidy",
@@ -244,7 +275,9 @@ enum ChoreMarketplaceCatalog {
             category: .living,
             instructions: "Fluff cushions, dust coffee and side tables, and straighten decor so the room is guest-ready.",
             effort: .medium,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .preteen,
+            needs: [.formalLiving]
         ),
         ChoreTemplate(
             id: "living-formal-room-vacuum",
@@ -252,7 +285,9 @@ enum ChoreMarketplaceCatalog {
             category: .living,
             instructions: "Vacuum carpets, rugs, and floor edges in the formal living area thoroughly.",
             effort: .large,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .preteen,
+            needs: [.formalLiving]
         ),
         ChoreTemplate(
             id: "living-formal-dining",
@@ -260,7 +295,9 @@ enum ChoreMarketplaceCatalog {
             category: .living,
             instructions: "Dust the dining table, sideboard, and chair backs, and align every chair evenly.",
             effort: .medium,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .young,
+            needs: [.diningRoom]
         ),
         // Bedrooms
         ChoreTemplate(
@@ -279,7 +316,8 @@ enum ChoreMarketplaceCatalog {
             instructions: "Pick up clothes and toys off the floor, organize desk, and put items away.",
             effort: .medium,
             dailyLimit: 1,
-            dailyLimitScope: .perMember
+            dailyLimitScope: .perMember,
+            minimumAge: .young
         ),
         ChoreTemplate(
             id: "bedroom-vacuum",
@@ -288,7 +326,8 @@ enum ChoreMarketplaceCatalog {
             instructions: "Clear the floor first and vacuum your entire bedroom including corners and under the bed.",
             effort: .medium,
             dailyLimit: 1,
-            dailyLimitScope: .perMember
+            dailyLimitScope: .perMember,
+            minimumAge: .preteen
         ),
         ChoreTemplate(
             id: "bedroom-change-sheets",
@@ -297,7 +336,8 @@ enum ChoreMarketplaceCatalog {
             instructions: "Strip old pillowcases and sheets, put them in the hamper, and put on fresh sheets.",
             effort: .large,
             dailyLimit: 1,
-            dailyLimitScope: .perMember
+            dailyLimitScope: .perMember,
+            minimumAge: .preteen
         ),
         ChoreTemplate(
             id: "bedroom-organize-desk",
@@ -306,7 +346,8 @@ enum ChoreMarketplaceCatalog {
             instructions: "Stack books neatly, return pens to holders, throw away scrap paper, and wipe surface.",
             effort: .small,
             dailyLimit: 1,
-            dailyLimitScope: .perMember
+            dailyLimitScope: .perMember,
+            minimumAge: .young
         ),
         ChoreTemplate(
             id: "bedroom-organize-closet",
@@ -315,7 +356,8 @@ enum ChoreMarketplaceCatalog {
             instructions: "Fold clothes neatly in drawers, hang up shirts and jackets, and clear the closet floor.",
             effort: .medium,
             dailyLimit: 1,
-            dailyLimitScope: .perMember
+            dailyLimitScope: .perMember,
+            minimumAge: .young
         ),
         ChoreTemplate(
             id: "bedroom-dust-furniture",
@@ -324,7 +366,8 @@ enum ChoreMarketplaceCatalog {
             instructions: "Clear dresser tops and nightstands, dust surfaces and lamps, and arrange items neatly.",
             effort: .small,
             dailyLimit: 1,
-            dailyLimitScope: .perMember
+            dailyLimitScope: .perMember,
+            minimumAge: .young
         ),
         ChoreTemplate(
             id: "bedroom-guest-refresh",
@@ -332,7 +375,9 @@ enum ChoreMarketplaceCatalog {
             category: .bedroom,
             instructions: "Dust nightstands and headboard, smooth the bedspread, and keep the guest room fresh for visitors.",
             effort: .medium,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .young,
+            needs: [.guestRoom]
         ),
         ChoreTemplate(
             id: "bedroom-primary-tidy",
@@ -340,7 +385,8 @@ enum ChoreMarketplaceCatalog {
             category: .bedroom,
             instructions: "Straighten pillows and throw blanket, clear cups, and dust nightstands.",
             effort: .small,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .preteen
         ),
         // Bathrooms
         ChoreTemplate(
@@ -350,7 +396,8 @@ enum ChoreMarketplaceCatalog {
             instructions: "Put away toiletries, wipe the vanity counter dry, and hang bath and hand towels neatly.",
             effort: .small,
             dailyLimit: 1,
-            dailyLimitScope: .perMember
+            dailyLimitScope: .perMember,
+            minimumAge: .young
         ),
         ChoreTemplate(
             id: "home-clean-bathroom-sink",
@@ -359,7 +406,8 @@ enum ChoreMarketplaceCatalog {
             instructions: "Wipe the mirror streak-free, scrub the sink and faucet, and fold hand towels.",
             effort: .medium,
             dailyLimit: 1,
-            dailyLimitScope: .perMember
+            dailyLimitScope: .perMember,
+            minimumAge: .preteen
         ),
         ChoreTemplate(
             id: "bathroom-clean-toilet",
@@ -368,7 +416,8 @@ enum ChoreMarketplaceCatalog {
             instructions: "Scrub inside the bowl with cleaner, wipe the seat and exterior, and restock toilet paper if low.",
             effort: .medium,
             dailyLimit: 1,
-            dailyLimitScope: .perMember
+            dailyLimitScope: .perMember,
+            minimumAge: .teen
         ),
         ChoreTemplate(
             id: "bathroom-floor-trash",
@@ -377,7 +426,8 @@ enum ChoreMarketplaceCatalog {
             instructions: "Shake out bath mats, sweep and mop the bathroom floor, and empty the bathroom trash bin.",
             effort: .medium,
             dailyLimit: 1,
-            dailyLimitScope: .perMember
+            dailyLimitScope: .perMember,
+            minimumAge: .preteen
         ),
         ChoreTemplate(
             id: "bathroom-guest-refresh",
@@ -385,7 +435,9 @@ enum ChoreMarketplaceCatalog {
             category: .bathrooms,
             instructions: "Wipe the sink and mirror, restock soap, tissues, and a clean hand towel, and empty the trash bin.",
             effort: .medium,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .preteen,
+            needs: [.guestBathroom]
         ),
         ChoreTemplate(
             id: "bathroom-shower-tub",
@@ -393,7 +445,8 @@ enum ChoreMarketplaceCatalog {
             category: .bathrooms,
             instructions: "Rinse walls and tub, scrub soap residue off tiles and fixtures, and organize shampoo bottles neatly.",
             effort: .large,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .teen
         ),
         // Entry & Home
         ChoreTemplate(
@@ -410,7 +463,8 @@ enum ChoreMarketplaceCatalog {
             category: .home,
             instructions: "Move stray items aside, sweep and mop the entry hallway floor, and shake out the doormat.",
             effort: .medium,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .preteen
         ),
         ChoreTemplate(
             id: "home-clean-shoe-rack",
@@ -418,7 +472,8 @@ enum ChoreMarketplaceCatalog {
             category: .home,
             instructions: "Remove shoes, wipe dust and dirt off every shoe rack shelf, and put all shoes back neatly paired.",
             effort: .medium,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .young
         ),
         ChoreTemplate(
             id: "home-stairs-sweep",
@@ -426,7 +481,9 @@ enum ChoreMarketplaceCatalog {
             category: .home,
             instructions: "Clear items off the staircase, sweep every step from top to bottom, and wipe down the handrail.",
             effort: .medium,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .preteen,
+            needs: [.stairs]
         ),
         ChoreTemplate(
             id: "home-glass-handles",
@@ -434,7 +491,8 @@ enum ChoreMarketplaceCatalog {
             category: .home,
             instructions: "Clean fingerprints off entry mirrors, glass doors, light switches, and frequently touched handles.",
             effort: .small,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .young
         ),
         ChoreTemplate(
             id: "home-empty-all-trash",
@@ -442,7 +500,8 @@ enum ChoreMarketplaceCatalog {
             category: .home,
             instructions: "Collect trash from every bedroom and bathroom bin, put in fresh liners, and take bags out.",
             effort: .medium,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .young
         ),
         ChoreTemplate(
             id: "home-water-plants",
@@ -450,7 +509,8 @@ enum ChoreMarketplaceCatalog {
             category: .home,
             instructions: "Check soil moisture and water all indoor plants without overflowing saucers.",
             effort: .small,
-            dailyLimit: 1
+            dailyLimit: 1,
+            needs: [.plants]
         ),
         ChoreTemplate(
             id: "home-wash-car",
@@ -458,7 +518,9 @@ enum ChoreMarketplaceCatalog {
             category: .home,
             instructions: "Rinse exterior, wash with car soap and sponge, rinse clean, and dry with microfiber towel.",
             effort: .large,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .preteen,
+            needs: [.car]
         ),
         // Laundry
         ChoreTemplate(
@@ -467,7 +529,8 @@ enum ChoreMarketplaceCatalog {
             category: .laundry,
             instructions: "Gather dirty clothes and towels from bedroom hampers and bathrooms and bring them to laundry.",
             effort: .small,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .young
         ),
         ChoreTemplate(
             id: "laundry-fold-put-away",
@@ -475,7 +538,8 @@ enum ChoreMarketplaceCatalog {
             category: .laundry,
             instructions: "Fold clean clothes neatly and place them into the right drawers and closet.",
             effort: .medium,
-            dailyLimit: nil
+            dailyLimit: nil,
+            minimumAge: .preteen
         ),
         ChoreTemplate(
             id: "laundry-deliver-rooms",
@@ -483,7 +547,8 @@ enum ChoreMarketplaceCatalog {
             category: .laundry,
             instructions: "Place each family member’s folded clothes and fresh bathroom towels neatly in their room.",
             effort: .small,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .young
         ),
         ChoreTemplate(
             id: "laundry-start-wash",
@@ -491,7 +556,19 @@ enum ChoreMarketplaceCatalog {
             category: .laundry,
             instructions: "Separate lights and darks, load the washer, add detergent, and start the cycle.",
             effort: .small,
-            dailyLimit: 2
+            dailyLimit: 2,
+            minimumAge: .preteen,
+            needs: [.washingMachine]
+        ),
+        ChoreTemplate(
+            id: "laundry-hang-dry",
+            title: "Hang Laundry to Dry",
+            category: .laundry,
+            instructions: "Shake out wet clothes, hang them with space between each piece, and put the basket away.",
+            effort: .small,
+            dailyLimit: 2,
+            minimumAge: .young,
+            replacedBy: .dryer
         ),
         ChoreTemplate(
             id: "laundry-match-socks",
@@ -499,7 +576,8 @@ enum ChoreMarketplaceCatalog {
             category: .laundry,
             instructions: "Pair up all clean socks and hang shirts neatly on hangers.",
             effort: .small,
-            dailyLimit: nil
+            dailyLimit: nil,
+            minimumAge: .young
         ),
         // Pets & Yard
         ChoreTemplate(
@@ -508,7 +586,8 @@ enum ChoreMarketplaceCatalog {
             category: .petsAndYard,
             instructions: "Rinse the water bowl, refill with fresh water, and serve the right food portion.",
             effort: .small,
-            dailyLimit: 2
+            dailyLimit: 2,
+            needs: [.dog, .cat, .otherPet]
         ),
         ChoreTemplate(
             id: "pets-walk-dog",
@@ -516,7 +595,9 @@ enum ChoreMarketplaceCatalog {
             category: .petsAndYard,
             instructions: "Take the dog for at least a 20-minute walk and clean up afterward.",
             effort: .medium,
-            dailyLimit: 2
+            dailyLimit: 2,
+            minimumAge: .preteen,
+            needs: [.dog]
         ),
         ChoreTemplate(
             id: "pets-clean-area",
@@ -524,7 +605,29 @@ enum ChoreMarketplaceCatalog {
             category: .petsAndYard,
             instructions: "Scoop or clean the pet area, dispose of waste, and sweep around it.",
             effort: .medium,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .preteen,
+            needs: [.cat, .otherPet, .dog]
+        ),
+        ChoreTemplate(
+            id: "pets-fish-tank",
+            title: "Feed Fish & Wipe Tank Glass",
+            category: .petsAndYard,
+            instructions: "Feed the fish the right pinch of food and wipe the outside of the tank until the glass is clear.",
+            effort: .small,
+            dailyLimit: 1,
+            minimumAge: .young,
+            needs: [.fish]
+        ),
+        ChoreTemplate(
+            id: "pets-bird-cage",
+            title: "Clean Bird Cage",
+            category: .petsAndYard,
+            instructions: "Change the cage liner, rinse and refill the water and food cups, and sweep up around the cage.",
+            effort: .medium,
+            dailyLimit: 1,
+            minimumAge: .preteen,
+            needs: [.bird]
         ),
         ChoreTemplate(
             id: "yard-sweep-patio",
@@ -532,7 +635,9 @@ enum ChoreMarketplaceCatalog {
             category: .petsAndYard,
             instructions: "Sweep away leaves and dust and tidy outdoor chairs.",
             effort: .medium,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .young,
+            needs: [.balcony]
         ),
         ChoreTemplate(
             id: "yard-water-garden",
@@ -540,7 +645,29 @@ enum ChoreMarketplaceCatalog {
             category: .petsAndYard,
             instructions: "Water outdoor beds and potted plants evenly in the morning or evening.",
             effort: .medium,
-            dailyLimit: 1
+            dailyLimit: 1,
+            minimumAge: .young,
+            needs: [.garden]
+        ),
+        ChoreTemplate(
+            id: "yard-rake-leaves",
+            title: "Rake Leaves & Tidy Garden",
+            category: .petsAndYard,
+            instructions: "Rake leaves into a pile, bag them, and put garden toys and tools back in place.",
+            effort: .medium,
+            dailyLimit: 1,
+            minimumAge: .young,
+            needs: [.garden]
+        ),
+        ChoreTemplate(
+            id: "yard-mow-lawn",
+            title: "Mow the Lawn",
+            category: .petsAndYard,
+            instructions: "Clear the grass of toys and sticks, mow in even rows, and empty the clippings. An adult should be nearby.",
+            effort: .large,
+            dailyLimit: 1,
+            minimumAge: .teen,
+            needs: [.garden]
         ),
         // Study & Habits
         ChoreTemplate(
@@ -550,7 +677,9 @@ enum ChoreMarketplaceCatalog {
             instructions: "Complete all assigned homework neatly and pack finished notebooks in your bag.",
             effort: .medium,
             dailyLimit: 1,
-            dailyLimitScope: .perMember
+            dailyLimitScope: .perMember,
+            minimumAge: .young,
+            needs: [.schoolWork]
         ),
         ChoreTemplate(
             id: "study-reading",
@@ -559,7 +688,9 @@ enum ChoreMarketplaceCatalog {
             instructions: "Read a book for 20 focused minutes without screens.",
             effort: .small,
             dailyLimit: 1,
-            dailyLimitScope: .perMember
+            dailyLimitScope: .perMember,
+            minimumAge: .young,
+            needs: [.schoolWork]
         ),
         ChoreTemplate(
             id: "study-practice-music",
@@ -568,7 +699,9 @@ enum ChoreMarketplaceCatalog {
             instructions: "Complete a full 20-minute practice session of your assigned pieces.",
             effort: .medium,
             dailyLimit: 1,
-            dailyLimitScope: .perMember
+            dailyLimitScope: .perMember,
+            minimumAge: .young,
+            needs: [.music]
         ),
         ChoreTemplate(
             id: "study-pack-school-bag",
@@ -577,7 +710,9 @@ enum ChoreMarketplaceCatalog {
             instructions: "Pack books, water bottle, and lay out tomorrow’s clothes before bedtime.",
             effort: .small,
             dailyLimit: 1,
-            dailyLimitScope: .perMember
+            dailyLimitScope: .perMember,
+            minimumAge: .young,
+            needs: [.schoolWork]
         ),
     ]
 }
@@ -588,13 +723,26 @@ struct ChoreMarketplaceView: View {
     @Environment(\.dismiss) private var dismiss
     let household: Household
     var onViewAll: (() -> Void)? = nil
-    /// When set, tapping a template hands it back and closes, instead of opening the add form.
-    var onSelect: ((ChoreTemplate) -> Void)? = nil
+    /// When set, tapping a template hands it back with its reward and closes, instead of opening the add form.
+    var onSelect: ((ChoreTemplate, Int) -> Void)? = nil
 
     @State private var selectedCategory: ChoreCategory? = nil
     @State private var searchText = ""
     @State private var customizingTemplate: ChoreTemplate?
     @State private var creatingCustom = false
+    @State private var settingUp = false
+
+    private var rates: ChoreRates {
+        ChoreRates(household: household, answers: store.choreSetup)
+    }
+
+    private var forYourHome: [ChoreTemplate] {
+        guard let answers = store.choreSetup else { return [] }
+        return ChoreSuggester.suggestions(for: answers, in: household, existing: store.chores + store.archivedChores)
+            .filter { $0.status == .new }
+            .prefix(6)
+            .map(\.template)
+    }
 
     private var existingTitles: Set<String> {
         Set(store.chores.map { $0.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
@@ -617,11 +765,11 @@ struct ChoreMarketplaceView: View {
             List {
                 Section {
                     WrappingChipLayout(horizontalSpacing: 8, verticalSpacing: 8) {
-                        categoryChip(title: "All", symbol: "square.grid.2x2", selected: selectedCategory == nil, tint: .accentColor) {
+                        SelectionChip(title: "All", symbol: "square.grid.2x2", selected: selectedCategory == nil) {
                             selectedCategory = nil
                         }
                         ForEach(ChoreCategory.allCases) { category in
-                            categoryChip(
+                            SelectionChip(
                                 title: category.rawValue,
                                 symbol: category.symbol,
                                 selected: selectedCategory == category,
@@ -650,6 +798,31 @@ struct ChoreMarketplaceView: View {
                             }
                                 .font(.subheadline.weight(.semibold))
                                 .buttonStyle(.borderless)
+                        }
+                    }
+                }
+
+                if selectedCategory == nil && searchText.isEmpty {
+                    if onSelect == nil {
+                        Section {
+                            Button {
+                                settingUp = true
+                            } label: {
+                                Label(
+                                    store.choreSetup == nil ? "Get chores picked for your home" : "Update your home and budget",
+                                    systemImage: "wand.and.stars"
+                                )
+                            }
+                        } footer: {
+                            if store.choreSetup == nil {
+                                Text("Answer three quick questions to get a list with rewards.")
+                            }
+                        }
+                    }
+                    let suggested = forYourHome
+                    if !suggested.isEmpty {
+                        Section("For your home") {
+                            ForEach(suggested) { templateRow($0) }
                         }
                     }
                 }
@@ -695,8 +868,11 @@ struct ChoreMarketplaceView: View {
             }
             .sheet(item: $customizingTemplate) { template in
                 NavigationStack {
-                    ChoreEditor(household: household, chore: nil, template: template)
+                    ChoreEditor(household: household, chore: nil, template: template, templateMinor: rates[template.effort])
                 }
+            }
+            .sheet(isPresented: $settingUp) {
+                ChoreSetupView(household: household, answers: store.choreSetup)
             }
             .sheet(isPresented: $creatingCustom) {
                 NavigationStack {
@@ -706,37 +882,13 @@ struct ChoreMarketplaceView: View {
         }
     }
 
-    private func categoryChip(
-        title: String,
-        symbol: String,
-        selected: Bool,
-        tint: Color,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: symbol)
-                    .font(.caption.weight(.semibold))
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(selected ? tint : Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
-            .foregroundStyle(selected ? .white : .primary)
-        }
-        .buttonStyle(.plain)
-    }
-
     private func templateRow(_ template: ChoreTemplate) -> some View {
-        let suggested = template.suggestedMinor(for: household)
+        let suggested = rates[template.effort]
         let alreadyAdded = existingTitles.contains(template.title.lowercased())
 
         return Button {
             if let onSelect {
-                onSelect(template)
+                onSelect(template, suggested)
                 dismiss()
             } else {
                 customizingTemplate = template
@@ -799,5 +951,32 @@ struct ChoreMarketplaceView: View {
             .padding(.vertical, 2)
         }
         .buttonStyle(.plain)
+    }
+}
+
+struct SelectionChip: View {
+    let title: String
+    let symbol: String
+    let selected: Bool
+    var tint: Color = .accentColor
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                    .font(.caption.weight(.semibold))
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(selected ? tint : Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+            .foregroundStyle(selected ? .white : .primary)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

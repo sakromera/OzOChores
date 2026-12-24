@@ -19,6 +19,7 @@ struct HomeView: View {
 
     @State private var addingChore = false
     @State private var showingMarketplace = false
+    @State private var settingUpChores = false
     @State private var showingAdjustmentSheet = false
     @State private var invite = InviteFlow()
 
@@ -49,6 +50,10 @@ struct HomeView: View {
             .environment(\.insideMainTabBar, false)
             .environmentObject(store)
         }
+        .sheet(isPresented: $settingUpChores) {
+            ChoreSetupView(household: household, answers: store.choreSetup)
+                .environment(\.insideMainTabBar, false)
+        }
         .sheet(isPresented: $showingAdjustmentSheet) {
             NavigationStack {
                 AdjustmentForm(
@@ -63,6 +68,7 @@ struct HomeView: View {
         .onChange(of: navigationResetToken) { _, _ in
             addingChore = false
             showingMarketplace = false
+            settingUpChores = false
             showingAdjustmentSheet = false
             invite.reset()
         }
@@ -163,6 +169,37 @@ struct HomeView: View {
                 .buttonStyle(.plain)
                 .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                 .listRowBackground(Color.clear)
+            }
+
+            if store.chores.isEmpty && store.archivedChores.isEmpty {
+                Section {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 10) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(Color.accentColor.opacity(0.15))
+                                    .frame(width: 38, height: 38)
+                                Image(systemName: "wand.and.stars")
+                                    .foregroundStyle(.tint)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Set up chores for your home")
+                                    .font(.headline)
+                                Text("Answer three quick questions to get a chore list with rewards. You choose what to add.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Button {
+                            settingUpChores = true
+                        } label: {
+                            Text("Get my chore list")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .padding(.vertical, 4)
+                }
             }
 
             if activeEarningMembers.isEmpty && store.supportsSharing && store.isOwner {

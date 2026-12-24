@@ -411,3 +411,53 @@ final class HouseholdCacheStore {
         try? fm.removeItem(at: fileURL(uid: uid))
     }
 }
+
+/// Keeps an admin's chore setup answers on this device only. They include children's ages, so they stay out of backups.
+final class ChoreSetupStore {
+    static let shared = ChoreSetupStore()
+    private let fm = FileManager.default
+
+    private struct SavedSetup: Codable {
+        let household: Household
+        let answers: ChoreSetupAnswers
+    }
+
+    private func directory() throws -> URL {
+        var url = (fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory)
+            .appendingPathComponent("OzOChoresSetup", isDirectory: true)
+        try fm.createDirectory(at: url, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try url.setResourceValues(values)
+        return url
+    }
+
+    private func fileURL(uid: String) throws -> URL {
+        let hash = String(DomainValidation.sha256Hex(Data(uid.utf8)).prefix(24))
+        return try directory().appendingPathComponent("setup_\(hash).json")
+    }
+
+    func save(_ answers: ChoreSetupAnswers, uid: String, household: Household) {
+        do {
+            let data = try JSONEncoder().encode(SavedSetup(household: household, answers: answers))
+            try data.write(to: fileURL(uid: uid), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch {
+            // Best effort: the admin can answer again.
+        }
+    }
+
+    /// Deletes the answers if they were for another household, since this account has left it.
+    func load(uid: String, household: Household) -> ChoreSetupAnswers? {
+        guard let data = try? Data(contentsOf: fileURL(uid: uid)) else { return nil }
+        guard let saved = try? JSONDecoder().decode(SavedSetup.self, from: data),
+              saved.household.isSameHousehold(as: household) else {
+            remove(uid: uid)
+            return nil
+        }
+        return saved.answers
+    }
+
+    func remove(uid: String) {
+        try? fm.removeItem(at: fileURL(uid: uid))
+    }
+}

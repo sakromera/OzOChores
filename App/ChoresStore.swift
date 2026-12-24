@@ -58,6 +58,8 @@ final class ChoresStore: ObservableObject {
     @Published private(set) var incidents: [Incident] = []
     @Published private(set) var members: [Member] = []
     @Published private(set) var formerMembers: [Member] = []
+    /// This admin's answers to the chore setup, if they've done it on this device.
+    @Published private(set) var choreSetup: ChoreSetupAnswers?
     @Published private(set) var draftChoreIDs: Set<String> = []
     @Published private(set) var householdChoreCountsByDay: [String: Int] = [:]
     @Published private(set) var shareLinkActive = false
@@ -81,6 +83,7 @@ final class ChoresStore: ObservableObject {
     var supportsSharing: Bool { backend.supportsSharing }
     private var allMembersByID: [String: Member] = [:]
     private var lastKnownSnapshot: HouseholdSnapshot?
+    private var choreSetupHousehold: Household?
     private var pendingNotificationTasks: [Task<Void, Never>] = []
     private var pollingTask: Task<Void, Never>?
     private var sessionTask: Task<Void, Never>?
@@ -220,6 +223,8 @@ final class ChoresStore: ObservableObject {
             guard sessionGeneration == token else { return }
             if let currentUID = uid {
                 HouseholdCacheStore.shared.remove(uid: currentUID)
+                // The answers exist nowhere else, and iCloud also reports an account change when it's briefly unavailable.
+                if error.isAccessRevoked { ChoreSetupStore.shared.remove(uid: currentUID) }
                 ProofPhotoCache.shared.clearAll(uid: currentUID)
             }
             await reloadSession()
@@ -327,6 +332,7 @@ final class ChoresStore: ObservableObject {
         try await backend.leaveHousehold()
         if let currentUID {
             HouseholdCacheStore.shared.remove(uid: currentUID)
+            ChoreSetupStore.shared.remove(uid: currentUID)
             SubmissionDraftStore.shared.clearAll(uid: currentUID)
             ProofPhotoCache.shared.clearAll(uid: currentUID)
         }
@@ -338,6 +344,7 @@ final class ChoresStore: ObservableObject {
         try await backend.deleteHousehold()
         if let currentUID {
             HouseholdCacheStore.shared.remove(uid: currentUID)
+            ChoreSetupStore.shared.remove(uid: currentUID)
             SubmissionDraftStore.shared.clearAll(uid: currentUID)
             ProofPhotoCache.shared.clearAll(uid: currentUID)
         }
@@ -379,6 +386,37 @@ final class ChoresStore: ObservableObject {
         )
         guard sessionGeneration == token else { return }
         applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
+    }
+
+    /// Adds the chores that aren't in the household's list yet, all or none. Fails if the household was switched meanwhile.
+    func addChores(_ chores: [Chore], to household: Household) async throws {
+        // Another admin may have added some by hand since the last sync, which only their names can tell.
+        await refresh()
+        guard isCurrent(household) else { throw AppError.accountChanged }
+        guard syncError == nil else {
+            throw AppError.message("Couldn’t check your family’s chores in iCloud. Check your connection and try again.")
+        }
+        let new = chores.filter { chore in
+            !(self.chores + archivedChores).contains { $0.id == chore.id || $0.title.isSameChoreName(as: chore.title) }
+        }
+        guard !new.isEmpty else { return }
+        let token = sessionGeneration
+        let snapshot = try await backend.addChores(new)
+        guard sessionGeneration == token else { return }
+        applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
+    }
+
+    private func isCurrent(_ household: Household) -> Bool {
+        guard case .ready(let current, _) = session else { return false }
+        return current.isSameHousehold(as: household)
+    }
+
+    func saveChoreSetup(_ answers: ChoreSetupAnswers, household: Household) {
+        guard isCurrent(household) else { return }
+        choreSetup = answers
+        if backend.supportsSharing, let uid {
+            ChoreSetupStore.shared.save(answers, uid: uid, household: household)
+        }
     }
 
     func archiveChore(choreId: String) async throws {
@@ -841,10 +879,12 @@ final class ChoresStore: ObservableObject {
             clearData()
             session = .iCloudUnavailable(message)
         case .onboarding(let userID):
+            ChoreSetupStore.shared.remove(uid: userID)
             clearData()
             uid = userID
             session = .onboarding
         case .needsProfile(let household, let userID):
+            ChoreSetupStore.shared.remove(uid: userID)
             clearData()
             uid = userID
             session = .joining(household)
@@ -877,10 +917,12 @@ final class ChoresStore: ObservableObject {
         let previousBaseline = lastKnownSnapshot
             ?? (backend.supportsSharing ? HouseholdCacheStore.shared.load(uid: snapshot.uid)?.snapshot : nil)
         if !offline, let previousBaseline {
-            // Saving something can bring in a report that just arrived, which would otherwise never be announced.
+            // Saving something can bring in a report or chores that just arrived, which would otherwise never be announced.
             let events = HouseholdChangeDetector.detect(previous: previousBaseline, current: snapshot).filter {
-                if case .incident = $0.route { return true }
-                return notifyChanges
+                switch $0.route {
+                case .incident, .chore, .chores: true
+                default: notifyChanges
+                }
             }
             if !events.isEmpty && backend.supportsSharing {
                 let task = Task { @MainActor in
@@ -893,6 +935,12 @@ final class ChoresStore: ObservableObject {
 
         uid = snapshot.uid
         isOwner = snapshot.isOwner
+        if choreSetupHousehold?.isSameHousehold(as: snapshot.household) != true {
+            choreSetupHousehold = snapshot.household
+            choreSetup = backend.supportsSharing
+                ? ChoreSetupStore.shared.load(uid: snapshot.uid, household: snapshot.household)
+                : nil
+        }
 
         chores = snapshot.chores
             .filter(\.active)
@@ -997,6 +1045,8 @@ final class ChoresStore: ObservableObject {
         formerMembers = []
         allMembersByID = [:]
         lastKnownSnapshot = nil
+        choreSetup = nil
+        choreSetupHousehold = nil
         draftChoreIDs = []
         householdChoreCountsByDay = [:]
         shareLinkActive = false

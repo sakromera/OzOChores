@@ -30,6 +30,7 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
     private var incidentEvidence: [String: IncidentEvidence] = [:]
     var nowProvider: () -> Date = { Date() }
     var uploadPhotoInterceptor: ((String) throws -> Void)?
+    var refreshInterceptor: (() throws -> Void)?
 
     init(uid: String = "local-admin") {
         self.uid = uid
@@ -63,7 +64,8 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
     }
 
     func refresh() async throws -> HouseholdSnapshot {
-        try lock.withLock { try snapshotLocked() }
+        try refreshInterceptor?()
+        return try lock.withLock { try snapshotLocked() }
     }
 
     func createHousehold(displayName: String, name: String, currency: String, timeZone: String) async throws -> HouseholdSnapshot {
@@ -168,49 +170,41 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
         dailyLimitScope: DailyLimitScope,
         shortTaskThresholdMinutes: Int? = nil
     ) async throws -> HouseholdSnapshot {
-        let cleanTitle = try DomainValidation.text(title, label: "Chore name")
-        let cleanDetails = try DomainValidation.optionalText(details, label: "Instructions", max: 200)
-        if let dailyLimit {
-            guard (1...20).contains(dailyLimit) else {
-                throw AppError.validation("Daily limit must be between 1 and 20.")
-            }
-        }
-        if let shortTaskThresholdMinutes {
-            guard (0...60).contains(shortTaskThresholdMinutes) else {
-                throw AppError.validation("Short-task flag threshold must be between 0 and 60 minutes.")
-            }
-        }
-        guard (1...DomainValidation.maxChoreMinor).contains(amountMinor) else {
-            throw AppError.validation("Enter a reward greater than zero and within the allowed limit.")
-        }
+        let clean = try DomainValidation.chore(Chore(
+            id: choreId,
+            title: title,
+            amountMinor: amountMinor,
+            active: true,
+            details: details,
+            dailyLimit: dailyLimit,
+            dailyLimitScope: dailyLimitScope,
+            shortTaskThresholdMinutes: shortTaskThresholdMinutes
+        ))
         return try lock.withLock {
             try requireAdminLocked()
-            if isNew {
-                let active = chores[choreId]?.active ?? true
-                chores[choreId] = Chore(
-                    id: choreId,
-                    title: cleanTitle,
-                    amountMinor: amountMinor,
-                    active: active,
-                    details: cleanDetails,
-                    dailyLimit: dailyLimit,
-                    dailyLimitScope: dailyLimitScope,
-                    shortTaskThresholdMinutes: shortTaskThresholdMinutes
-                )
-            } else {
-                guard let existing = chores[choreId] else {
-                    throw AppError.validation("Chore not found.")
-                }
-                chores[choreId] = Chore(
-                    id: choreId,
-                    title: cleanTitle,
-                    amountMinor: amountMinor,
-                    active: existing.active,
-                    details: cleanDetails,
-                    dailyLimit: dailyLimit,
-                    dailyLimitScope: dailyLimitScope,
-                    shortTaskThresholdMinutes: shortTaskThresholdMinutes
-                )
+            guard isNew || chores[choreId] != nil else {
+                throw AppError.validation("Chore not found.")
+            }
+            chores[choreId] = Chore(
+                id: choreId,
+                title: clean.title,
+                amountMinor: clean.amountMinor,
+                active: chores[choreId]?.active ?? true,
+                details: clean.details,
+                dailyLimit: clean.dailyLimit,
+                dailyLimitScope: clean.dailyLimitScope,
+                shortTaskThresholdMinutes: clean.shortTaskThresholdMinutes
+            )
+            return try snapshotLocked()
+        }
+    }
+
+    func addChores(_ chores: [Chore]) async throws -> HouseholdSnapshot {
+        let clean = try chores.map(DomainValidation.chore)
+        return try lock.withLock {
+            try requireAdminLocked()
+            for chore in clean where self.chores[chore.id] == nil {
+                self.chores[chore.id] = chore
             }
             return try snapshotLocked()
         }

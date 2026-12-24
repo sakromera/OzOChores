@@ -425,9 +425,9 @@ final class HouseholdTests: XCTestCase {
         for template in ChoreMarketplaceCatalog.all {
             XCTAssertFalse(template.title.isEmpty)
             XCTAssertFalse(template.instructions.isEmpty)
-            XCTAssertGreaterThan(template.suggestedMinor(for: egp), 0)
-            XCTAssertGreaterThan(template.suggestedMinor(for: usd), 0)
-            XCTAssertGreaterThan(template.suggestedMinor(for: jpy), 0)
+            for household in [egp, usd, jpy] {
+                XCTAssertGreaterThan(ChoreRates(household: household)[template.effort], 0)
+            }
         }
         // Shared kitchen chore defaults to whole-family limit; personal bed chore defaults to per-member limit.
         XCTAssertEqual(

@@ -52,6 +52,12 @@ struct Household: Equatable, Codable, Sendable {
         return String(DomainValidation.sha256Hex(Data("\(id)|\(adminUid)|\(ms)".utf8)).prefix(24))
     }
 
+    /// Whether both are the same household rather than one deleted and created again. The creation time can lose a
+    /// fraction of a second on its way through iCloud, so it only has to be close.
+    func isSameHousehold(as other: Household) -> Bool {
+        id == other.id && adminUid == other.adminUid && abs(createdAt.timeIntervalSince(other.createdAt)) < 1
+    }
+
     var localizedTimeZoneName: String {
         guard let zone else { return timeZone }
         return zone.localizedName(for: .generic, locale: .current) ?? timeZone.replacingOccurrences(of: "_", with: " ")
@@ -1260,6 +1266,34 @@ enum DomainValidation {
             throw AppError.validation("\(label) must be at most \(max) characters.")
         }
         return trimmed
+    }
+
+    static func chore(_ chore: Chore) throws -> Chore {
+        let title = try text(chore.title, label: "Chore name")
+        let details = try optionalText(chore.details, label: "Instructions", max: 200)
+        if let dailyLimit = chore.dailyLimit {
+            guard (1...20).contains(dailyLimit) else {
+                throw AppError.validation("Daily limit must be between 1 and 20.")
+            }
+        }
+        if let minutes = chore.shortTaskThresholdMinutes {
+            guard (0...60).contains(minutes) else {
+                throw AppError.validation("Short-task flag threshold must be between 0 and 60 minutes.")
+            }
+        }
+        guard (1...maxChoreMinor).contains(chore.amountMinor) else {
+            throw AppError.validation("Enter a reward greater than zero and within the allowed limit.")
+        }
+        return Chore(
+            id: chore.id,
+            title: title,
+            amountMinor: chore.amountMinor,
+            active: chore.active,
+            details: details,
+            dailyLimit: chore.dailyLimit,
+            dailyLimitScope: chore.dailyLimitScope,
+            shortTaskThresholdMinutes: chore.shortTaskThresholdMinutes
+        )
     }
 
     static func timeZone(_ value: String) throws -> String {

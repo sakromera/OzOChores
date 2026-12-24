@@ -507,6 +507,18 @@ enum HouseholdChangeDetector {
                 }
             }
 
+            let newChores = current.chores.filter { $0.active && prevChores[$0.id] == nil }
+            if newChores.count > 1 {
+                let ids = newChores.map(\.id).sorted().joined(separator: "|")
+                let names = newChores.prefix(2).map(\.title).joined(separator: ", ")
+                let more = newChores.count - 2
+                appendEvent(
+                    id: "member-chores-new-\(DomainValidation.sha256Hex(Data(ids.utf8)).prefix(16))",
+                    title: "\(newChores.count) new chores available",
+                    body: more > 0 ? "\(names), and \(more) more" : names,
+                    route: .chores
+                )
+            }
             for chore in current.chores where chore.active {
                 if let old = prevChores[chore.id] {
                     if !old.active {
@@ -524,7 +536,7 @@ enum HouseholdChangeDetector {
                             route: .chore(id: chore.id)
                         )
                     }
-                } else {
+                } else if newChores.count == 1 {
                     appendEvent(
                         id: "member-chore-new-\(chore.id)",
                         title: "New chore available",

@@ -1327,27 +1327,30 @@ struct ChoreEditor: View {
     @State private var operation = OperationStatus()
     @FocusState private var titleFocused: Bool
 
-    init(household: Household, chore: Chore?, template: ChoreTemplate? = nil, offersMarketplace: Bool = true) {
+    /// `templateMinor` is what `template` should pay.
+    init(
+        household: Household,
+        chore: Chore?,
+        template: ChoreTemplate? = nil,
+        templateMinor: Int? = nil,
+        offersMarketplace: Bool = true
+    ) {
         self.household = household
         self.chore = chore
         self.template = template
         self.offersMarketplace = offersMarketplace && chore == nil && template == nil
-        let initialMinor = chore?.amountMinor ?? template?.suggestedMinor(for: household)
+        let initialMinor = chore?.amountMinor ?? templateMinor
         _title = State(initialValue: chore?.title ?? template?.title ?? "")
-        _amount = State(initialValue: initialMinor.map { Self.amountText($0, household: household) } ?? "")
+        _amount = State(initialValue: initialMinor.map { household.amountText($0) } ?? "")
         _details = State(initialValue: chore?.details ?? template?.instructions ?? "")
         _dailyLimit = State(initialValue: chore != nil ? (chore?.dailyLimit ?? 0) : (template?.dailyLimit ?? 1))
         _dailyLimitScope = State(initialValue: chore?.dailyLimitScope ?? template?.dailyLimitScope ?? .household)
         _shortThresholdChoice = State(initialValue: chore?.shortTaskThresholdMinutes ?? -1)
     }
 
-    private static func amountText(_ minor: Int, household: Household) -> String {
-        (Decimal(minor) / household.scale).formatted(.number.grouping(.never))
-    }
-
-    private func apply(_ template: ChoreTemplate) {
+    private func apply(_ template: ChoreTemplate, minor: Int) {
         title = template.title
-        amount = Self.amountText(template.suggestedMinor(for: household), household: household)
+        amount = household.amountText(minor)
         details = template.instructions
         dailyLimit = template.dailyLimit ?? 1
         dailyLimitScope = template.dailyLimitScope
