@@ -1125,7 +1125,7 @@ private struct ChoreCatalog: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    HStack(spacing: 8) {
+                    ChoreTagRow {
                         if let limit = chore.dailyLimit {
                             HStack(spacing: 3) {
                                 Image(systemName: "repeat")
@@ -1178,7 +1178,7 @@ private struct ChoreCatalog: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
                     }
-                    HStack(spacing: 8) {
+                    ChoreTagRow {
                         if let limit = chore.dailyLimit {
                             HStack(spacing: 3) {
                                 Image(systemName: "repeat")
@@ -1229,6 +1229,18 @@ private struct ChoreCatalog: View {
                     .layoutPriority(1)
                     .foregroundStyle(.tint)
             }
+        }
+    }
+}
+
+/// Keeps a chore's tags on one line, stacking them when they'd push the row wider than the list.
+private struct ChoreTagRow<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) { content }
+            VStack(alignment: .leading, spacing: 4) { content }
         }
     }
 }
