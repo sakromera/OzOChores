@@ -3,6 +3,7 @@ import UserNotifications
 
 enum AppNotificationRoute: Hashable, Codable, Sendable {
     case submission(id: String)
+    case incident(id: String)
     case rewardWeek(memberUID: String, weekKey: String)
     case chore(id: String)
     case settings
@@ -15,6 +16,7 @@ enum AppNotificationRoute: Hashable, Codable, Sendable {
         static let householdKey = "ozo.householdKey"
         static let recipientUid = "ozo.recipientUid"
         static let submissionId = "ozo.submissionId"
+        static let incidentId = "ozo.incidentId"
         static let memberUid = "ozo.memberUid"
         static let weekKey = "ozo.weekKey"
         static let choreId = "ozo.choreId"
@@ -32,6 +34,9 @@ enum AppNotificationRoute: Hashable, Codable, Sendable {
         case .submission(let id):
             info[Keys.routeType] = "submission"
             info[Keys.submissionId] = id
+        case .incident(let id):
+            info[Keys.routeType] = "incident"
+            info[Keys.incidentId] = id
         case .rewardWeek(let memberUID, let weekKey):
             info[Keys.routeType] = "rewardWeek"
             info[Keys.memberUid] = memberUID
@@ -62,6 +67,10 @@ enum AppNotificationRoute: Hashable, Codable, Sendable {
             case "submission":
                 if let id = userInfo[Keys.submissionId] as? String, !id.isEmpty {
                     return (.submission(id: id), householdKey, recipientUid)
+                }
+            case "incident":
+                if let id = userInfo[Keys.incidentId] as? String, !id.isEmpty {
+                    return (.incident(id: id), householdKey, recipientUid)
                 }
             case "rewardWeek":
                 if let uid = userInfo[Keys.memberUid] as? String, !uid.isEmpty,
@@ -195,6 +204,21 @@ enum HouseholdChangeDetector {
         let currentDeductions = Dictionary(uniqueKeysWithValues: current.deductions.map { ($0.id, $0) })
         let prevAdHoc = Dictionary(uniqueKeysWithValues: previous.adHocRewards.map { ($0.id, $0) })
 
+        let prevIncidents = Dictionary(uniqueKeysWithValues: previous.incidents.map { ($0.id, $0) })
+        for incident in current.incidents where prevIncidents[incident.id]?.status != incident.status {
+            guard (incident.reviewedByUid ?? incident.createdByUid) != me else { continue }
+            // Undone before this device ever saw it, so nothing moved in the end.
+            if incident.status == .approved,
+               current.adHocRewards.contains(where: { $0.incidentId == incident.id && $0.isReversed }) { continue }
+            guard let text = incidentText(incident, me: me, isAdmin: current.member.isAdmin, household: household, name: memberName) else { continue }
+            appendEvent(
+                id: "incident-\(incident.id)-\(incident.status.rawValue)",
+                title: text.title,
+                body: text.body,
+                route: .incident(id: incident.id)
+            )
+        }
+
         if current.member.isAdmin {
             // Admin notifications: new/updated member submissions, new members joining,
             // and actions taken by another admin (approvals, rejections, deductions, payouts).
@@ -290,6 +314,8 @@ enum HouseholdChangeDetector {
 
             for reward in current.adHocRewards {
                 let old = prevAdHoc[reward.id]
+                // The incident itself is announced instead, and undoing it is announced once rather than for each side.
+                if reward.incidentId != nil && (!reward.isReversed || old == nil || reward.amountMinor > 0) { continue }
                 if old == nil && reward.isReversed {
                     if reward.reversedByUid != me && reward.createdByUid != me {
                         let detail = (reward.reversalReason?.isEmpty == false)
@@ -299,7 +325,7 @@ enum HouseholdChangeDetector {
                             id: "admin-adhoc-reversed-\(reward.id)",
                             title: "Ad-hoc reward reversed for \(memberName(reward.uid))",
                             body: detail,
-                            route: .rewardWeek(memberUID: reward.uid, weekKey: reward.week)
+                            route: reward.incidentId.map { .incident(id: $0) } ?? .rewardWeek(memberUID: reward.uid, weekKey: reward.week)
                         )
                     }
                 } else if old == nil && reward.createdByUid != me {
@@ -329,7 +355,7 @@ enum HouseholdChangeDetector {
                         id: "admin-adhoc-reversed-\(reward.id)",
                         title: title,
                         body: detail,
-                        route: .rewardWeek(memberUID: reward.uid, weekKey: reward.week)
+                        route: reward.incidentId.map { .incident(id: $0) } ?? .rewardWeek(memberUID: reward.uid, weekKey: reward.week)
                     )
                 }
             }
@@ -447,6 +473,7 @@ enum HouseholdChangeDetector {
 
             for reward in current.adHocRewards where reward.uid == me {
                 let old = prevAdHoc[reward.id]
+                if reward.incidentId != nil && !reward.isReversed { continue }
                 if old == nil && reward.isReversed {
                     let detail = (reward.reversalReason?.isEmpty == false)
                         ? "\(reward.reason) (\(household.signedMoney(reward.amountMinor))) was reversed: \(reward.reversalReason!)"
@@ -455,7 +482,7 @@ enum HouseholdChangeDetector {
                         id: "member-adhoc-reversed-\(reward.id)",
                         title: "Ad-hoc reward reversed",
                         body: detail,
-                        route: .rewardWeek(memberUID: me, weekKey: reward.week)
+                        route: reward.incidentId.map { .incident(id: $0) } ?? .rewardWeek(memberUID: me, weekKey: reward.week)
                     )
                 } else if old == nil {
                     let actor = !reward.createdByUid.isEmpty ? nameByID[reward.createdByUid] : nil
@@ -475,7 +502,7 @@ enum HouseholdChangeDetector {
                         id: "member-adhoc-reversed-\(reward.id)",
                         title: "Reward reversed: \(household.signedMoney(-reward.amountMinor))",
                         body: detail,
-                        route: .rewardWeek(memberUID: me, weekKey: reward.week)
+                        route: reward.incidentId.map { .incident(id: $0) } ?? .rewardWeek(memberUID: me, weekKey: reward.week)
                     )
                 }
             }
@@ -509,6 +536,39 @@ enum HouseholdChangeDetector {
         }
 
         return events
+    }
+
+    private static func incidentText(
+        _ incident: Incident,
+        me: String,
+        isAdmin: Bool,
+        household: Household,
+        name: (String) -> String
+    ) -> (title: String, body: String)? {
+        let accused = name(incident.accusedUid)
+        let amount = household.money(incident.amountMinor)
+        let category = incident.category == .bonus ? incident.summary : incident.category.title
+        let note = incident.adminComment.map { " · Note: \($0)" } ?? ""
+        guard isAdmin || incident.involves(me) else { return nil }
+        let isAccused = incident.accusedUid == me
+        guard let affected = incident.affectedUid.map(name) else {
+            return (isAdmin ? "\(amount) deducted from \(accused)" : "Reward deduction: -\(amount)", incident.summary)
+        }
+        switch incident.status {
+        case .pending:
+            if isAdmin { return ("\(affected) reported \(accused)", "\(category) · about \(amount). Tap to review.") }
+            return isAccused ? ("\(affected) reported you", "\(category) · about \(amount). An admin will decide.") : nil
+        case .approved:
+            if isAdmin { return ("\(amount) moved from \(accused) to \(affected)", "\(category)\(note)") }
+            return isAccused
+                ? ("\(amount) went to \(affected)", "\(category)\(note)")
+                : ("You got \(amount) from \(accused)", "\(category)\(note)")
+        case .rejected:
+            if isAdmin { return ("\(affected)’s report about \(accused) was rejected", "\(category)\(note)") }
+            return isAccused
+                ? ("\(affected)’s report about you was rejected", "No money was moved. \(category)\(note)")
+                : ("Your report about \(accused) was rejected", "No money was moved. \(category)\(note)")
+        }
     }
 }
 

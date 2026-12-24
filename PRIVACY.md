@@ -9,15 +9,16 @@
 None. OzOChores operates with no developer servers, no advertising SDKs, and no third-party analytics or crash telemetry.
 
 ## 2. Apple iCloud (CloudKit) Storage
-All household data—including household name, member display names, optional payout details (such as a payment link, username, phone number, email, or card number), chore definitions, Before & After proof photos, reward balances, deductions, and payout records—is stored exclusively in your private and shared **Apple iCloud (CloudKit)** container and cached locally on your device for offline access. This data is governed by Apple’s Privacy Policy and is never accessible to the developer. OzOChores never processes financial transactions; when an admin opens an external payment app (such as InstaPay, Telda, Apple Cash via Messages, Venmo, Cash App, or PayPal), the transfer happens directly in that app.
+All household data—including household name, member display names, optional payout details (such as a payment link, username, phone number, email, or card number), chore definitions, Before & After proof photos, misbehavior reports (including any note, voice recording, or photo attached to them), reward balances, deductions, and payout records—is stored exclusively in your private and shared **Apple iCloud (CloudKit)** container and cached locally on your device for offline access. This data is governed by Apple’s Privacy Policy and is never accessible to the developer. OzOChores never processes financial transactions; when an admin opens an external payment app (such as InstaPay, Telda, Apple Cash via Messages, Venmo, Cash App, or PayPal), the transfer happens directly in that app.
 
 If you save a card number so an admin can pay it through InstaPay, only the number is stored, never the expiry date or security code. It is encrypted on your device before it is sent to iCloud, can be read only by your household, and only its last four digits are kept in the offline copy on your devices.
 
 ## 3. Permissions Used
-- **Camera:** Used to capture Before and After photos of completed chores, and to read a QR code when you tap **Scan InstaPay QR**. Scanning happens on your device and doesn’t take or save a photo. Capture timestamps are read locally on-device to validate completion timing, and other photo metadata is stripped before upload to iCloud.
+- **Camera:** Used to capture Before and After photos of completed chores and optional photos for misbehavior reports, and to read a QR code when you tap **Scan InstaPay QR**. Scanning happens on your device and doesn’t take or save a photo. Capture timestamps are read locally on-device to validate completion timing, and other photo metadata is stripped before upload to iCloud.
+- **Microphone:** Used only while you record a voice note for a misbehavior report. The recording is stored in your household’s iCloud. In the app, only admins and the two members involved can play it.
 - **Local Network & Nearby Interaction:** Used optionally when an admin holds two iPhones together to transfer an iCloud household invite directly between devices.
 - **Contacts (no permission needed):** If you tap **Choose from Contacts** to fill in payout details, Apple’s contact picker gives OzOChores only the name and the phone number or email you pick. The app cannot see the rest of your contacts.
-- **Notifications:** Used to deliver Apple Push Notifications for chore submissions, approvals, rejections, deductions, and weekly payouts.
+- **Notifications:** Used to deliver Apple Push Notifications for chore submissions, approvals, rejections, misbehavior reports, deductions, and weekly payouts.
 
 ## 4. On-Device Preferences
 OzOChores saves your selected color theme and appearance mode locally on your device using Apple’s standard `UserDefaults`.

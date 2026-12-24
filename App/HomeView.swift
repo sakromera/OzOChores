@@ -55,9 +55,10 @@ struct HomeView: View {
         }
         .sheet(isPresented: $showingAdjustmentSheet) {
             NavigationStack {
-                RewardAdjustmentSheet(
+                AdjustmentForm(
                     household: household,
-                    initialMemberID: selectedRewardMemberID
+                    isAdmin: member.isAdmin,
+                    initialMemberID: member.isAdmin ? selectedRewardMemberID : nil
                 )
             }
             .environment(\.insideMainTabBar, false)
@@ -137,6 +138,8 @@ struct HomeView: View {
     @ViewBuilder
     private func adminBody(currentWeek: String, now: Date) -> some View {
         let pendingSubmissions = store.submissions.filter { $0.status == .pending }
+        let pendingIncidents = store.incidents.filter { $0.status == .pending }
+        let pendingReviewCount = store.pendingReviewCount
         let earningMembers = rewardMembersForAdmin
         let memberSummaries = earningMembers.map { person -> (Member, RewardSummary, RewardWeek?) in
             let personWeeks = store.weeks.filter { $0.uid == person.id }
@@ -144,15 +147,20 @@ struct HomeView: View {
             let thisWeek = personWeeks.first { $0.week == currentWeek }
             return (person, summary, thisWeek)
         }
-        let familyThisWeek = memberSummaries.reduce(0) { $0 + $1.1.thisWeekEarnedMinor }
-        let familyPaidThisWeek = memberSummaries.reduce(0) { $0 + $1.1.thisWeekPaidMinor }
-        let familyReadyToPay = memberSummaries.reduce(0) { $0 + $1.1.readyToPayMinor }
-        let familyDeductedThisWeek = memberSummaries.reduce(0) { $0 + ($1.2?.totalDeductedMinor ?? 0) }
+        // What one member owes doesn't lower what the others are paid, so it's shown on its own.
+        let family = RewardSummary(weeks: store.weeks, currentWeek: currentWeek)
         let recentItems = recentFamilyActivity()
 
         List {
-            if !pendingSubmissions.isEmpty {
+            if pendingReviewCount > 0 {
                 Section {
+                    ForEach(pendingIncidents) { incident in
+                        NavigationLink {
+                            IncidentDetails(household: household, incidentID: incident.id)
+                        } label: {
+                            IncidentRow(household: household, incident: incident)
+                        }
+                    }
                     ForEach(pendingSubmissions.prefix(5)) { submission in
                         NavigationLink {
                             SubmissionDetails(household: household, submissionID: submission.id, reviewing: true)
@@ -166,14 +174,14 @@ struct HomeView: View {
                         }
                     }
                     if pendingSubmissions.count > 5 {
-                        NavigationLink("See all \(pendingSubmissions.count) pending reviews") {
+                        NavigationLink("See all \(pendingSubmissions.count) pending chores") {
                             SubmissionList(household: household, reviewing: true)
                         }
                         .font(.subheadline.weight(.medium))
                     }
                 } header: {
                     HStack(spacing: 6) {
-                        Text("Needs review (\(pendingSubmissions.count))")
+                        Text("Needs review (\(pendingReviewCount))")
                     }
                 }
             }
@@ -185,12 +193,11 @@ struct HomeView: View {
                     AdminPulseCard(
                         theme: themeManager.theme,
                         weekLabel: household.weekRangeLabel(for: currentWeek),
-                        familyThisWeekText: household.money(familyThisWeek),
-                        paidText: familyPaidThisWeek > 0 ? household.money(familyPaidThisWeek) : nil,
-                        readyToPayText: household.money(familyReadyToPay),
-                        hasReadyToPay: familyReadyToPay > 0,
-                        pendingCount: pendingSubmissions.count,
-                        deductedText: familyDeductedThisWeek > 0 ? household.money(familyDeductedThisWeek) : nil
+                        toPayText: household.money(family.thisWeekMinor),
+                        paidText: family.thisWeekPaidMinor > 0 ? household.money(family.thisWeekPaidMinor) : nil,
+                        pastWeeksText: family.readyToPayMinor > 0 ? household.money(family.readyToPayMinor) : nil,
+                        pendingCount: pendingReviewCount,
+                        debtText: family.debtMinor > 0 ? household.money(family.debtMinor) : nil
                     )
                 }
                 .buttonStyle(.plain)
@@ -321,17 +328,17 @@ struct HomeView: View {
                                 }
                                 Spacer()
                                 VStack(alignment: .trailing, spacing: 2) {
-                                    Text(household.money(summary.thisWeekEarnedMinor))
+                                    Text(household.money(summary.thisWeekHeadlineMinor))
                                         .font(.subheadline.weight(.semibold))
                                         .monospacedDigit()
-                                        .foregroundStyle(.primary)
+                                        .foregroundStyle(summary.debtMinor > 0 ? Color.red : .primary)
                                     if summary.readyToPayMinor > 0 {
                                         Text("Ready: \(household.money(summary.readyToPayMinor))")
                                             .font(.caption2.weight(.semibold))
                                             .foregroundStyle(Color.accentColor)
                                             .monospacedDigit()
                                     } else {
-                                        Text("This week")
+                                        Text(summary.debtMinor > 0 ? "Owes" : "This week")
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
                                     }
@@ -345,6 +352,8 @@ struct HomeView: View {
                     }
                 }
             }
+
+            IncidentSection(household: household, isAdmin: true)
 
             let totalChoresCount = store.chores.count + store.archivedChores.count
             Section("Added chores (\(store.chores.count))") {
@@ -506,7 +515,7 @@ struct HomeView: View {
     private func memberBody(currentWeek: String, now: Date) -> some View {
         let myWeeks = store.weeks.filter { $0.uid == store.uid }
         let thisWeek = myWeeks.first { $0.week == currentWeek }
-        let earned = thisWeek?.earnedMinor ?? 0
+        let earned = thisWeek?.headlineMinor ?? 0
         let alreadyPaid = thisWeek?.earlyPaidMinor ?? 0
         let pending = thisWeek?.pendingMinor ?? 0
         let bonuses = thisWeek?.bonusMinor ?? 0
@@ -542,6 +551,8 @@ struct HomeView: View {
                             adHocText: bonuses > 0 ? household.signedMoney(bonuses) : nil,
                             deductedText: deducted > 0 ? household.money(deducted) : nil,
                             paidText: alreadyPaid > 0 ? household.money(alreadyPaid) : nil,
+                            carriedText: thisWeek.flatMap { $0.carriedMinor != 0 ? household.signedMoney($0.carriedMinor) : nil },
+                            owes: (thisWeek?.owesMinor ?? 0) > 0,
                             approvedCount: doneCount,
                             pendingCount: pendingCount
                         )
@@ -651,6 +662,8 @@ struct HomeView: View {
                     .buttonStyle(.plain)
                 }
             }
+
+            IncidentSection(household: household, isAdmin: false) { showingAdjustmentSheet = true }
 
             Section("My activity") {
                 if myActivity.isEmpty {
@@ -765,21 +778,20 @@ private enum HomeActivityItem: Identifiable {
 private struct AdminPulseCard: View {
     let theme: AppTheme
     let weekLabel: String
-    let familyThisWeekText: String
+    let toPayText: String
     let paidText: String?
-    let readyToPayText: String
-    let hasReadyToPay: Bool
+    let pastWeeksText: String?
     let pendingCount: Int
-    let deductedText: String?
+    let debtText: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Family this week · \(weekLabel)")
+                    Text("To pay this week · \(weekLabel)")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.88))
-                    Text(familyThisWeekText)
+                    Text(toPayText)
                         .font(.system(.title, design: .rounded, weight: .bold))
                         .monospacedDigit()
                         .foregroundStyle(.white)
@@ -797,25 +809,17 @@ private struct AdminPulseCard: View {
                     .foregroundStyle(.white.opacity(0.85))
             }
 
-            HStack(spacing: 8) {
-                pulsePill(
-                    icon: "banknote.fill",
-                    text: "Ready: \(readyToPayText)",
-                    emphasized: hasReadyToPay
-                )
-                if pendingCount > 0 {
-                    pulsePill(
-                        icon: "clock.badge.exclamationmark",
-                        text: "\(pendingCount) pending",
-                        emphasized: true
-                    )
-                }
-                if let deductedText {
-                    pulsePill(
-                        icon: "minus.circle.fill",
-                        text: "-\(deductedText)",
-                        emphasized: false
-                    )
+            if pastWeeksText != nil || debtText != nil || pendingCount > 0 {
+                WrappingChipLayout {
+                    if let pastWeeksText {
+                        pulsePill(icon: "banknote.fill", text: "Past weeks to pay: \(pastWeeksText)", emphasized: true)
+                    }
+                    if let debtText {
+                        pulsePill(icon: "arrow.uturn.left.circle.fill", text: "Members owe: \(debtText)", emphasized: false)
+                    }
+                    if pendingCount > 0 {
+                        pulsePill(icon: "clock.badge.exclamationmark", text: "\(pendingCount) to review", emphasized: true)
+                    }
                 }
             }
         }

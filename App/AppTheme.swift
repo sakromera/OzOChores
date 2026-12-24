@@ -322,6 +322,9 @@ struct RewardHeroCard: View {
     var adHocText: String? = nil
     var deductedText: String? = nil
     var paidText: String? = nil
+    var carriedText: String? = nil
+    /// The member owes money, so `earnedText` is a negative balance.
+    var owes = false
     let approvedCount: Int
     let pendingCount: Int
 
@@ -331,10 +334,12 @@ struct RewardHeroCard: View {
         let percent = Int((progress * 100).rounded())
         let headerTitle = memberName.map { "\($0) · \(weekLabel)" } ?? "This week · \(weekLabel)"
         let subtitle: String = {
-            var parts = [deductedText != nil || adHocText != nil ? "Net earned" : "Earned"]
+            var parts = [owes ? (memberName == nil ? "You owe this" : "Owes this")
+                : deductedText != nil || adHocText != nil || carriedText != nil ? "Net earned" : "Earned"]
             parts.append("Pending \(pendingText)")
             if let adHocText { parts.append("Bonuses \(adHocText)") }
             if let deductedText { parts.append("Deductions -\(deductedText)") }
+            if let carriedText { parts.append("Earlier weeks \(carriedText)") }
             return parts.joined(separator: " · ")
         }()
 
@@ -369,7 +374,7 @@ struct RewardHeroCard: View {
                     Text(subtitle)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.white.opacity(0.9))
-                        .lineLimit(2)
+                        .lineLimit(3)
                     if let paidText {
                         Text("Already paid \(paidText)")
                             .font(.caption.weight(.semibold))

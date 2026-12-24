@@ -26,6 +26,8 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
     private var payouts: [String: RewardPayout] = [:]
     private var deductions: [String: RewardDeduction] = [:]
     private var adHocRewards: [String: AdHocReward] = [:]
+    private var incidents: [String: Incident] = [:]
+    private var incidentEvidence: [String: IncidentEvidence] = [:]
     var nowProvider: () -> Date = { Date() }
     var uploadPhotoInterceptor: ((String) throws -> Void)?
 
@@ -132,6 +134,8 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
             payouts.removeAll()
             deductions.removeAll()
             adHocRewards.removeAll()
+            incidents.removeAll()
+            incidentEvidence.removeAll()
         }
     }
 
@@ -868,7 +872,9 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
             submissions: Array(submissions.values),
             payouts: Array(payouts.values),
             deductions: Array(deductions.values),
-            adHocRewards: Array(adHocRewards.values)
+            adHocRewards: Array(adHocRewards.values),
+            household: household,
+            now: nowProvider()
         ).first { $0.uid == targetUID && $0.week == week }
     }
 
@@ -926,27 +932,62 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
         let cleanReason = try DomainValidation.optionalText(reason, label: "Reversal reason", max: 120)
         return try lock.withLock {
             try requireAdminLocked()
-            guard let existing = adHocRewards[rewardId] else {
+            let existing = AdHocReward.reversedTogether(with: rewardId).compactMap { adHocRewards[$0] }
+            guard !existing.isEmpty else {
                 throw AppError.validation("Reward not found.")
             }
-            if existing.isReversed {
-                return try snapshotLocked()
+            let open = existing.filter { !$0.isReversed }
+            for reward in open { try ensureUnlockedLocked(uid: reward.uid, week: reward.week) }
+            for reward in open {
+                adHocRewards[reward.id] = reward.reversed(by: uid, reason: cleanReason, at: nowProvider())
             }
-            try ensureUnlockedLocked(uid: existing.uid, week: existing.week)
-            adHocRewards[rewardId] = AdHocReward(
-                id: existing.id,
-                uid: existing.uid,
-                reason: existing.reason,
-                amountMinor: existing.amountMinor,
-                occurredAt: existing.occurredAt,
-                week: existing.week,
-                createdByUid: existing.createdByUid,
-                reversedAt: nowProvider(),
-                reversedByUid: uid,
-                reversalReason: cleanReason
-            )
             return try snapshotLocked()
         }
+    }
+
+    func createIncident(_ draft: IncidentDraft) async throws -> HouseholdSnapshot {
+        try lock.withLock {
+            let household = try requireHouseholdLocked()
+            if let existing = incidents[draft.id] {
+                try draft.matches(existing, createdBy: uid)
+                return try snapshotLocked()
+            }
+            try saveLocked(try draft.incident(by: uid, household: household, members: Array(members.values), now: nowProvider()))
+            incidentEvidence[draft.id] = IncidentEvidence(photo: draft.photo, voice: draft.voice)
+            return try snapshotLocked()
+        }
+    }
+
+    func reviewIncident(incidentId: String, approvedMinor: Int?, comment: String?) async throws -> HouseholdSnapshot {
+        try lock.withLock {
+            try requireAdminLocked()
+            guard let existing = incidents[incidentId] else { throw AppError.validation("Report not found.") }
+            try saveLocked(try existing.reviewed(
+                approvedMinor: approvedMinor,
+                comment: comment,
+                by: uid,
+                household: try requireHouseholdLocked(),
+                now: nowProvider()
+            ))
+            return try snapshotLocked()
+        }
+    }
+
+    func incidentEvidence(incidentId: String) async throws -> IncidentEvidence {
+        try lock.withLock {
+            guard let incident = incidents[incidentId], let evidence = incidentEvidence[incidentId],
+                  members[uid]?.isAdmin == true || incident.involves(uid) else {
+                throw AppError.validation("You cannot view this report.")
+            }
+            return evidence
+        }
+    }
+
+    private func saveLocked(_ incident: Incident) throws {
+        let entries = try incident.transfer(members: Array(members.values), household: try requireHouseholdLocked())
+        for entry in entries { try ensureUnlockedLocked(uid: entry.uid, week: entry.week) }
+        for entry in entries { adHocRewards[entry.id] = entry }
+        incidents[incident.id] = incident
     }
 
     func preparePayout(uid targetUID: String, week: String, expectedMinor: Int) async throws -> HouseholdSnapshot {
@@ -1123,7 +1164,8 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
             submissions: Array(submissions.values),
             payouts: Array(payouts.values),
             deductions: Array(deductions.values),
-            adHocRewards: Array(adHocRewards.values)
+            adHocRewards: Array(adHocRewards.values),
+            incidents: Array(incidents.values)
         )
     }
 }
@@ -1206,6 +1248,14 @@ extension LocalBackend {
             backend.deductions = [
                 "d1": RewardDeduction(id: "d1", uid: "kid-sam", reason: "Screen time rule broken", amountMinor: 100, occurredAt: oneHourAgo, week: thisWeek, createdByUid: "admin-dad")
             ]
+            backend.incidents = [
+                "i1": Incident(
+                    id: "i1", accusedUid: "kid-alex", affectedUid: "kid-maya", createdByUid: "kid-maya", category: .tookOrBroke,
+                    note: "Alex broke my headphones.", hasPhoto: true, voiceSeconds: nil, estimatedMinor: 1000,
+                    occurredAt: twoHoursAgo, createdAt: oneHourAgo, fingerprint: "demo-i1"
+                )
+            ]
+            backend.incidentEvidence["i1"] = IncidentEvidence(photo: beforePhoto, voice: nil)
             backend.payouts = [
                 "\(earlierWeek)_kid-alex": RewardPayout(id: "\(earlierWeek)_kid-alex", uid: "kid-alex", week: earlierWeek, state: "paid", payoutId: "pay-1", lockedMinor: 2200, paidAt: lastWeekDate, paidMinor: 2200, paidByUid: "admin-dad", paymentMethod: .appleCash)
             ]

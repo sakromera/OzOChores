@@ -365,7 +365,8 @@ private extension HouseholdSnapshot {
             submissions: submissions,
             payouts: payouts,
             deductions: deductions,
-            adHocRewards: adHocRewards
+            adHocRewards: adHocRewards,
+            incidents: incidents
         )
     }
 }

@@ -72,6 +72,7 @@ struct RewardsView: View {
                                 || $0.totalDeductedMinor > 0
                                 || $0.bonusMinor > 0
                                 || $0.hasRecordedActivity
+                                || $0.owesMinor > 0
                         )
                     }
                     let summary = RewardSummary(weeks: weeks, currentWeek: current)
@@ -81,58 +82,34 @@ struct RewardsView: View {
                             let allSummaries = earningMembers.map { person in
                                 (person, RewardSummary(weeks: store.weeks.filter { $0.uid == person.id }, currentWeek: current))
                             }
-                            let familyReadyToPay = allSummaries.reduce(0) { $0 + $1.1.readyToPayMinor }
-                            let familyThisWeek = allSummaries.reduce(0) { $0 + $1.1.thisWeekEarnedMinor }
-                            Section("Family overview") {
-                                ForEach(allSummaries, id: \.0.id) { person, personSummary in
-                                    Button {
-                                        selectedMember = person.id
-                                    } label: {
-                                        HStack {
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(person.displayName)
-                                                    .font(.body.weight(person.id == activeID ? .semibold : .regular))
-                                                    .foregroundStyle(.primary)
-                                                Text("This week: \(household.money(personSummary.thisWeekEarnedMinor))"
-                                                    + (personSummary.thisWeekPaidMinor > 0 ? " · \(household.money(personSummary.thisWeekPaidMinor)) paid" : ""))
-                                                    .font(.caption)
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                            Spacer()
-                                            VStack(alignment: .trailing, spacing: 2) {
-                                                Text(household.money(personSummary.readyToPayMinor))
-                                                    .font(.subheadline.weight(.semibold))
-                                                    .monospacedDigit()
-                                                    .foregroundStyle(personSummary.readyToPayMinor > 0 ? Color.accentColor : .secondary)
-                                                Text("Ready to pay")
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                            if person.id == activeID {
-                                                Image(systemName: "checkmark.circle.fill")
-                                                    .foregroundStyle(.tint)
-                                            }
+                            let family = RewardSummary(weeks: store.weeks, currentWeek: current)
+                            Section("Whole family") {
+                                LabeledContent("To pay this week", value: household.money(family.thisWeekMinor))
+                                LabeledContent("Past weeks to pay", value: household.money(family.readyToPayMinor))
+                                if family.debtMinor > 0 {
+                                    LabeledContent("Members owe", value: household.money(family.debtMinor))
+                                        .foregroundStyle(.red)
+                                }
+                            }
+                            Section {
+                                Menu {
+                                    ForEach(allSummaries, id: \.0.id) { person, personSummary in
+                                        Toggle(isOn: Binding(get: { person.id == activeID }, set: { _ in selectedMember = person.id })) {
+                                            Text(person.displayName)
+                                            Text(memberStatus(personSummary))
                                         }
-                                        .contentShape(Rectangle())
                                     }
-                                    .buttonStyle(.plain)
-                                }
-
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("Family total ready to pay")
-                                            .font(.subheadline.weight(.semibold))
-                                        Text("This week (all members): \(household.money(familyThisWeek))")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
+                                } label: {
+                                    LabeledContent {
+                                        HStack(spacing: 4) {
+                                            Text(earningMembers.first { $0.id == activeID }?.displayName ?? "Choose")
+                                            Image(systemName: "chevron.up.chevron.down").font(.caption)
+                                        }
+                                        .foregroundStyle(.tint)
+                                    } label: {
+                                        Text("Member").foregroundStyle(Color.primary)
                                     }
-                                    Spacer()
-                                    Text(household.money(familyReadyToPay))
-                                        .font(.headline.bold())
-                                        .monospacedDigit()
-                                        .foregroundStyle(familyReadyToPay > 0 ? Color.accentColor : .secondary)
                                 }
-                                .padding(.vertical, 2)
                             }
                         } else if isAdmin, let onlyMember = earningMembers.first {
                             Section {
@@ -141,7 +118,7 @@ struct RewardsView: View {
                         }
 
                         Section {
-                            let earned = thisWeek?.earnedMinor ?? 0
+                            let earned = thisWeek?.headlineMinor ?? 0
                             let alreadyPaid = thisWeek?.earlyPaidMinor ?? 0
                             let pending = thisWeek?.pendingMinor ?? 0
                             let bonuses = thisWeek?.bonusMinor ?? 0
@@ -160,6 +137,8 @@ struct RewardsView: View {
                                 adHocText: bonuses > 0 ? household.signedMoney(bonuses) : nil,
                                 deductedText: deducted > 0 ? household.money(deducted) : nil,
                                 paidText: alreadyPaid > 0 ? household.money(alreadyPaid) : nil,
+                                carriedText: thisWeek.flatMap { $0.carriedMinor != 0 ? household.signedMoney($0.carriedMinor) : nil },
+                                owes: summary.debtMinor > 0,
                                 approvedCount: done,
                                 pendingCount: pendingCount
                             )
@@ -311,6 +290,10 @@ struct RewardsView: View {
                                     .foregroundStyle(.orange)
                             }
                             LabeledContent("This week (not paid yet)", value: household.money(summary.thisWeekMinor))
+                            if summary.debtMinor > 0 {
+                                LabeledContent(isAdmin ? "Owes" : "You owe", value: household.money(-summary.debtMinor))
+                                    .foregroundStyle(.red)
+                            }
                             LabeledContent("Paid to date", value: household.money(summary.paidMinor))
                             LabeledContent("Total earned", value: household.money(summary.totalMinor)).bold()
                         }
@@ -362,8 +345,9 @@ struct RewardsView: View {
                                         let hasGuidedHandoff = memberConfig?.canUseGuidedHandoff == true
                                         LabeledContent(
                                             "Net approved balance",
-                                            value: household.money(week.earlyPaidMinor > 0 ? week.earnedMinor : week.approvedMinor)
+                                            value: household.money(week.payoutId != nil && week.earlyPaidMinor == 0 ? week.approvedMinor : week.earnedMinor)
                                         )
+                                        CarriedBalanceRows(household: household, week: week)
                                         if week.bonusMinor > 0 {
                                             LabeledContent("Bonuses", value: household.signedMoney(week.bonusMinor))
                                                 .font(.subheadline)
@@ -580,8 +564,9 @@ struct RewardsView: View {
         }
         .sheet(isPresented: $showingAdjustmentSheet) {
             NavigationStack {
-                RewardAdjustmentSheet(
+                AdjustmentForm(
                     household: household,
+                    isAdmin: true,
                     initialMemberID: memberID
                 )
             }
@@ -659,7 +644,7 @@ struct RewardsView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { reward in
-            Text("Reversing “\(reward.reason)” (\(household.signedMoney(reward.amountMinor))) records a reversal in \(store.name(for: reward.uid))’s history so both entries remain visible.")
+            Text(reward.reversalMessage(memberName: store.name(for: reward.uid), household: household))
         }
         .alert(
             "Payment error",
@@ -722,6 +707,14 @@ struct RewardsView: View {
                 Text("\(name) was already paid everything during the week. Closing it stops further changes and lets you clear its photos.")
             }
         }
+    }
+
+    private func memberStatus(_ summary: RewardSummary) -> String {
+        var parts = [summary.debtMinor > 0
+            ? "Owes \(household.money(summary.debtMinor))"
+            : "This week \(household.money(summary.thisWeekMinor))"]
+        if summary.readyToPayMinor > 0 { parts.append("Past weeks \(household.money(summary.readyToPayMinor))") }
+        return parts.joined(separator: " · ")
     }
 
     private func weeklyActivityItems(uid: String?, week: String) -> [WeekLedgerItem] {
@@ -800,6 +793,7 @@ struct RewardsView: View {
             if week.paidAt != nil { return ("Paid", .green) }
             if week.payoutId != nil { return ("Locked", .blue) }
             if week.pendingCount > 0 { return ("Review needed", .orange) }
+            if week.owesMinor > 0 && week.carriesDebt { return ("Below zero", .red) }
             if week.approvedMinor == 0 {
                 if week.earlyPaidMinor > 0 { return ("Paid", .green) }
                 return (week.totalDeductedMinor > 0 ? "Fully deducted" : "No balance", .secondary)
@@ -860,11 +854,29 @@ private struct EarlyPaymentRows: View {
             LabeledContent("Paid during the week", value: household.money(week.earlyPaidMinor))
                 .foregroundStyle(.blue)
             LabeledContent("Left to pay", value: household.money(week.approvedMinor)).bold()
-            if week.overpaidMinor > 0 {
-                Text("Later changes mean \(household.money(week.overpaidMinor)) more was paid than earned. It isn’t taken from other weeks.")
+            if week.owesMinor > 0 && !week.carriesDebt {
+                Text("Later changes mean \(household.money(week.owesMinor)) more was paid than earned. It isn’t taken from other weeks.")
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
+        }
+    }
+}
+
+/// What came in from earlier weeks, and what this week leaves the member owing.
+private struct CarriedBalanceRows: View {
+    let household: Household
+    let week: RewardWeek
+
+    var body: some View {
+        if week.carriedMinor != 0 {
+            LabeledContent("From earlier weeks", value: household.signedMoney(week.carriedMinor))
+                .foregroundStyle(week.carriedMinor < 0 ? .red : .green)
+        }
+        if week.owesMinor > 0 && week.carriesDebt {
+            Text("\(household.money(week.owesMinor)) is owed. It comes out of what’s earned next.")
+                .font(.caption)
+                .foregroundStyle(.red)
         }
     }
 }
@@ -945,8 +957,8 @@ struct RewardWeekDetailView: View {
         let negativeAdHocTotal = adHoc.filter { !$0.isReversed && $0.amountMinor < 0 }.reduce(0) { $0 + (-$1.amountMinor) }
         let deductedTotal = deds.filter { !$0.isPayment }.reduce(0) { $0 + $1.amountMinor } + negativeAdHocTotal
         let hasEarlyPayment = (weekSummary?.earlyPaidMinor ?? 0) > 0
-        let netTotal = (hasEarlyPayment ? weekSummary?.earnedMinor : weekSummary?.approvedMinor)
-            ?? max(0, approvedGross + bonusTotal - deductedTotal)
+        let isLockedWithoutEarlyPayment = weekLocked && !hasEarlyPayment
+        let netTotal = (isLockedWithoutEarlyPayment ? weekSummary?.approvedMinor : weekSummary?.earnedMinor) ?? 0
 
         List {
             Section("Week summary") {
@@ -975,6 +987,7 @@ struct RewardWeekDetailView: View {
                 } else {
                     LabeledContent("Net weekly balance", value: household.money(netTotal)).bold()
                     if let weekSummary {
+                        CarriedBalanceRows(household: household, week: weekSummary)
                         EarlyPaymentRows(household: household, week: weekSummary)
                     }
                 }
@@ -1068,7 +1081,7 @@ struct RewardWeekDetailView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { reward in
-            Text("Reversing “\(reward.reason)” (\(household.signedMoney(reward.amountMinor))) records a reversal in \(store.name(for: reward.uid))’s history so both entries remain visible.")
+            Text(reward.reversalMessage(memberName: store.name(for: reward.uid), household: household))
         }
         .alert(
             "Action failed",
@@ -1077,355 +1090,6 @@ struct RewardWeekDetailView: View {
             Button("OK", role: .cancel) { operation.error = nil }
         } message: {
             Text(operation.error ?? "")
-        }
-    }
-}
-
-/// Unified admin sheet for both ad-hoc bonuses (+) and misbehavior deductions (-).
-struct RewardAdjustmentSheet: View {
-    private enum Direction: String, CaseIterable, Identifiable {
-        case bonus = "+ Bonus"
-        case deduction = "− Deduction"
-        var id: String { rawValue }
-    }
-
-    @EnvironmentObject private var store: ChoresStore
-    @EnvironmentObject private var themeManager: ThemeManager
-    @Environment(\.dismiss) private var dismiss
-    let household: Household
-    private let initialMemberID: String?
-    @State private var selectedUID: String = ""
-    @State private var didInitializeSelection = false
-    @State private var direction: Direction = .bonus
-    @State private var reason = ""
-    @State private var amount = ""
-    @State private var occurredAt = Date()
-    @State private var draftRewardID = UUID().uuidString
-    @State private var operation = OperationStatus()
-
-    private let bonusQuickReasons = [
-        "Extra helpful",
-        "Great attitude",
-        "Thank you",
-        "Balance correction",
-        "Above and beyond",
-    ]
-
-    private let deductionQuickReasons = [
-        "Not listening",
-        "Fighting / arguing",
-        "Screen time rule broken",
-        "Messy room",
-        "Disrespectful behavior",
-    ]
-
-    private var quickReasons: [String] {
-        direction == .bonus ? bonusQuickReasons : deductionQuickReasons
-    }
-
-    private var quickAmountMajors: [Int] {
-        switch household.currency.uppercased() {
-        case "EGP", "INR", "TRY", "MXN", "ZAR", "PHP", "THB":
-            [10, 20, 50, 100]
-        case "JPY", "KRW":
-            [100, 200, 500, 1000]
-        case "SAR", "AED", "QAR":
-            [5, 10, 20, 50]
-        default:
-            [1, 2, 5, 10]
-        }
-    }
-
-    init(household: Household, initialMemberID: String?) {
-        self.household = household
-        self.initialMemberID = initialMemberID
-    }
-
-    private func parseEnteredSignedMinor() throws -> Int {
-        let trimmed = amount.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw AppError.validation("Enter a reward or deduction amount.")
-        }
-        if trimmed.hasPrefix("-") || trimmed.hasPrefix("\u{2212}") || trimmed.hasPrefix("+") {
-            return try household.signedMinorUnits(trimmed)
-        }
-        let magnitude = try household.minorUnits(trimmed)
-        return direction == .bonus ? magnitude : -magnitude
-    }
-
-    private func parsedSignedMinor() -> Int? {
-        try? parseEnteredSignedMinor()
-    }
-
-    var body: some View {
-        let activeMembers = store.members
-            .filter { !$0.isAdmin }
-            .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
-        let selectionValid = activeMembers.contains(where: { $0.id == selectedUID })
-        let targetWeekKey = household.week(containing: occurredAt)
-        let targetWeek = selectionValid ? store.weeks.first { $0.uid == selectedUID && $0.week == targetWeekKey } : nil
-        let weekLocked = targetWeek?.payoutId != nil
-        let currentNetMinor = targetWeek?.approvedMinor ?? 0
-        let rawWeekNet: Int = {
-            guard selectionValid else { return 0 }
-            let approvedSubs = store.submissions
-                .filter { $0.uid == selectedUID && $0.week == targetWeekKey && $0.status == .approved }
-                .reduce(0) { $0 + $1.amountMinor }
-            let activeAdHoc = store.adHocRewards
-                .filter { $0.uid == selectedUID && $0.week == targetWeekKey && !$0.isReversed }
-                .reduce(0) { $0 + $1.amountMinor }
-            let deds = store.deductions
-                .filter { $0.uid == selectedUID && $0.week == targetWeekKey }
-                .reduce(0) { $0 + $1.amountMinor }
-            return approvedSubs + activeAdHoc - deds
-        }()
-        let signedMinor = parsedSignedMinor()
-        let projectedNetMinor = signedMinor.map { max(0, rawWeekNet + $0) }
-        let isPositive = (signedMinor ?? (direction == .bonus ? 1 : -1)) >= 0
-        let accentColor: Color = isPositive ? .green : .red
-        let trimmedAmount = amount.trimmingCharacters(in: .whitespacesAndNewlines)
-        let amountHint: String? = {
-            if trimmedAmount.isEmpty { return nil }
-            if signedMinor == nil {
-                return "Enter a valid non-zero amount for \(household.currency)."
-            }
-            return nil
-        }()
-        let canSave = selectionValid
-            && !weekLocked
-            && !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && signedMinor != nil
-            && !operation.busy
-
-        Form {
-            Section("Who is this for?") {
-                Picker("Member", selection: $selectedUID) {
-                    if !selectionValid {
-                        Text("Select a member").tag("")
-                    }
-                    ForEach(activeMembers) { person in
-                        let memberBalance = store.weeks.first(where: { $0.uid == person.id && $0.week == targetWeekKey })?.approvedMinor ?? 0
-                        Text("\(person.displayName) · \(household.money(memberBalance))")
-                            .tag(person.id)
-                    }
-                }
-                if !selectedUID.isEmpty && !selectionValid {
-                    Label("The previously selected member is no longer eligible. Choose an active member above.", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-            }
-
-            Section("Type & amount") {
-                Picker("Adjustment type", selection: $direction) {
-                    ForEach(Direction.allCases) { option in
-                        Text(option.rawValue).tag(option)
-                    }
-                }
-                .pickerStyle(.segmented)
-
-                HStack {
-                    Text("\(isPositive ? "+" : "-")\(household.currency)")
-                        .foregroundStyle(accentColor)
-                        .font(.subheadline.weight(.semibold))
-                    TextField(
-                        isPositive ? "Bonus amount (\(household.currency))" : "Deduction amount (\(household.currency))",
-                        text: $amount
-                    )
-                    .keyboardType(.decimalPad)
-                }
-
-                if let amountHint {
-                    Text(amountHint)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
-
-                WrappingChipLayout(horizontalSpacing: 8, verticalSpacing: 8) {
-                    ForEach(quickAmountMajors, id: \.self) { major in
-                        let formatted = "\(major)"
-                        let selected = trimmedAmount == formatted
-                        let prefix = isPositive ? "+" : "-"
-                        Button("\(prefix)\(major) \(household.currency)") {
-                            amount = formatted
-                        }
-                        .font(.caption.weight(.semibold))
-                        .monospacedDigit()
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(
-                            selected ? accentColor.opacity(0.18) : Color.secondary.opacity(0.12),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(selected ? accentColor : .primary)
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-
-            Section("Reason & week") {
-                TextField(
-                    isPositive ? "Reason (e.g. Helped carry groceries)" : "Reason (e.g. Screen time rule broken)",
-                    text: $reason
-                )
-                WrappingChipLayout(horizontalSpacing: 8, verticalSpacing: 8) {
-                    ForEach(quickReasons, id: \.self) { preset in
-                        Button(preset) {
-                            reason = preset
-                        }
-                        .font(.caption.weight(.medium))
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(
-                            reason == preset ? accentColor.opacity(0.16) : Color.secondary.opacity(0.12),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(reason == preset ? accentColor : .primary)
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.vertical, 2)
-
-                DatePicker(
-                    "Date",
-                    selection: $occurredAt,
-                    in: household.earliestCompletionDate...max(Date(), household.earliestCompletionDate)
-                )
-                LabeledContent("Applies to week", value: household.weekRangeLabel(for: targetWeekKey))
-            }
-
-            if selectionValid {
-                Section("Weekly impact") {
-                    if weekLocked {
-                        Label("This week is already locked or paid. Bonuses and deductions can only be added to open weeks.", systemImage: "lock.fill")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    } else {
-                        LabeledContent("Current week balance", value: household.money(currentNetMinor))
-                        if let signedMinor, let projectedNetMinor {
-                            LabeledContent(
-                                signedMinor >= 0 ? "This bonus" : "This deduction",
-                                value: household.signedMoney(signedMinor)
-                            )
-                            .foregroundStyle(signedMinor >= 0 ? .green : .red)
-                            LabeledContent("New week balance", value: household.money(projectedNetMinor))
-                                .bold()
-                            if let paid = targetWeek?.earlyPaidMinor, paid > 0, rawWeekNet + signedMinor < 0 {
-                                Text("\(household.money(paid)) was already paid this week, so only what’s left can be deducted.")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            }
-                        }
-                    }
-                }
-            }
-
-            Section {
-                let missingReason = reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                if !canSave && !operation.busy {
-                    let hint: String = {
-                        if !selectionValid { return "Select a family member." }
-                        if weekLocked { return "This week is already locked or paid." }
-                        if missingReason && signedMinor == nil { return "Enter a non-zero amount and a short reason." }
-                        if signedMinor == nil { return "Enter a valid non-zero amount." }
-                        return "Enter a short reason."
-                    }()
-                    Label(hint, systemImage: "info.circle")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                Button(role: isPositive ? nil : .destructive) {
-                    submitAdjustment(uid: selectedUID)
-                } label: {
-                    let buttonLabel: String = {
-                        if let signedMinor {
-                            return signedMinor >= 0
-                                ? "Add bonus (\(household.signedMoney(signedMinor)))"
-                                : "Apply deduction (\(household.signedMoney(signedMinor)))"
-                        }
-                        return isPositive ? "Add bonus" : "Apply deduction"
-                    }()
-                    Label(buttonLabel, systemImage: isPositive ? "gift.fill" : "minus.circle.fill")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(accentColor)
-                .disabled(!canSave)
-                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                .listRowBackground(Color.clear)
-            } footer: {
-                Text("Recorded separately from chores (minimum weekly balance is \(household.money(0))). Swipe left in an open week to reverse while keeping both entries in history.")
-            }
-
-            OperationFeedback(status: operation)
-        }
-        .themedListBackground(themeManager.theme)
-        .keyboardDoneToolbar()
-        .navigationTitle("Bonus or deduction")
-        .navigationBarTitleDisplayMode(.inline)
-        .interactiveDismissDisabled(operation.busy)
-        .onAppear {
-            guard !didInitializeSelection else { return }
-            didInitializeSelection = true
-            if let initialMemberID, activeMembers.contains(where: { $0.id == initialMemberID }) {
-                selectedUID = initialMemberID
-            } else {
-                selectedUID = activeMembers.first?.id ?? ""
-            }
-        }
-        .onChange(of: direction) { oldDirection, _ in
-            let oldPresets = oldDirection == .bonus ? bonusQuickReasons : deductionQuickReasons
-            if oldPresets.contains(reason) {
-                reason = ""
-            }
-            let trimmed = amount.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.hasPrefix("+") || trimmed.hasPrefix("-") || trimmed.hasPrefix("\u{2212}") {
-                let remainder = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !remainder.hasPrefix("+") && !remainder.hasPrefix("-") && !remainder.hasPrefix("\u{2212}") {
-                    amount = remainder
-                }
-            }
-        }
-        .onChange(of: amount) { _, newValue in
-            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let first = trimmed.first, first == "-" || first == "\u{2212}" || first == "+" else { return }
-            let remainder = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
-            // Never strip multiple/conflicting signs like "+-5"; leave them intact so validation rejects them explicitly.
-            guard !remainder.hasPrefix("+"), !remainder.hasPrefix("-"), !remainder.hasPrefix("\u{2212}") else { return }
-            direction = (first == "+") ? .bonus : .deduction
-            amount = remainder
-        }
-        .onChange(of: activeMembers.map(\.id)) { _, validIDs in
-            if !selectedUID.isEmpty && !validIDs.contains(selectedUID) {
-                selectedUID = ""
-            }
-        }
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                Button("Cancel") { dismiss() }.disabled(operation.busy)
-            }
-        }
-    }
-
-    private func submitAdjustment(uid: String) {
-        operation.run {
-            let signed = try parseEnteredSignedMinor()
-            try await store.addAdHocReward(
-                rewardId: draftRewardID,
-                uid: uid,
-                reason: reason,
-                amountMinor: signed,
-                occurredAt: occurredAt
-            )
-            UINotificationFeedbackGenerator().notificationOccurred(signed >= 0 ? .success : .warning)
-            dismiss()
         }
     }
 }

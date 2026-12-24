@@ -878,6 +878,13 @@ struct AdHocReward: Identifiable, Equatable, Codable, Sendable {
     }
 
     var isReversed: Bool { reversedAt != nil }
+
+    func reversalMessage(memberName: String, household: Household) -> String {
+        let amount = household.signedMoney(amountMinor)
+        return !isTransfer
+            ? "Reversing “\(reason)” (\(amount)) records a reversal in \(memberName)’s history so both entries stay visible."
+            : "This undoes the whole transfer for both members (\(amount) for \(memberName)). Both entries stay visible in their history."
+    }
 }
 
 /// Money an admin confirms they've sent for a week that's still open.
@@ -902,8 +909,12 @@ struct RewardWeek: Identifiable, Equatable, Codable, Sendable {
     let week: String
     /// What's left to pay, or what was locked or paid at the end of the week.
     let approvedMinor: Int
-    /// Chores and bonuses minus deductions, before any payment.
+    /// Chores and bonuses minus deductions, plus what was carried in, before any payment. Below zero when the member owes money.
     let earnedMinor: Int
+    /// Brought in from earlier weeks: below zero for a debt, above zero if an earlier change means too little was paid.
+    let carriedMinor: Int
+    /// Whether what the member owes at the end of this week moves into the next one.
+    let carriesDebt: Bool
     /// Paid while the week was still open.
     let earlyPaidMinor: Int
     let adHocMinor: Int
@@ -920,8 +931,11 @@ struct RewardWeek: Identifiable, Equatable, Codable, Sendable {
     let hasBalanceMismatch: Bool
 
     var totalDeductedMinor: Int { deductedMinor + negativeAdHocMinor }
-    /// Paid early but no longer earned, e.g. after a later deduction. It isn't carried into another week.
-    var overpaidMinor: Int { max(0, earlyPaidMinor - earnedMinor) }
+    /// What the member owes: deductions beyond what they earned, or money paid early that's no longer earned.
+    var owesMinor: Int { max(0, earlyPaidMinor - earnedMinor) }
+    /// What was earned, or the negative balance once the member owes money.
+    var headlineMinor: Int { owesMinor > 0 ? -owesMinor : earnedMinor }
+    var balanceMinor: Int { owesMinor > 0 ? -owesMinor : approvedMinor }
     /// Everything was paid during the week, so there's nothing left to send before closing it.
     var isSettledEarly: Bool { payoutId == nil && earlyPaidMinor > 0 && approvedMinor == 0 && pendingCount == 0 }
 
@@ -931,6 +945,8 @@ struct RewardWeek: Identifiable, Equatable, Codable, Sendable {
         week: String,
         approvedMinor: Int,
         earnedMinor: Int? = nil,
+        carriedMinor: Int = 0,
+        carriesDebt: Bool = false,
         earlyPaidMinor: Int = 0,
         adHocMinor: Int = 0,
         bonusMinor: Int = 0,
@@ -950,6 +966,8 @@ struct RewardWeek: Identifiable, Equatable, Codable, Sendable {
         self.week = week
         self.approvedMinor = approvedMinor
         self.earnedMinor = earnedMinor ?? approvedMinor + earlyPaidMinor
+        self.carriedMinor = carriedMinor
+        self.carriesDebt = carriesDebt
         self.earlyPaidMinor = earlyPaidMinor
         self.adHocMinor = adHocMinor
         self.bonusMinor = bonusMinor
@@ -972,6 +990,8 @@ struct RewardWeek: Identifiable, Equatable, Codable, Sendable {
         week = try c.decode(String.self, forKey: .week)
         approvedMinor = try c.decode(Int.self, forKey: .approvedMinor)
         earnedMinor = try c.decodeIfPresent(Int.self, forKey: .earnedMinor) ?? approvedMinor
+        carriedMinor = try c.decodeIfPresent(Int.self, forKey: .carriedMinor) ?? 0
+        carriesDebt = try c.decodeIfPresent(Bool.self, forKey: .carriesDebt) ?? false
         earlyPaidMinor = try c.decodeIfPresent(Int.self, forKey: .earlyPaidMinor) ?? 0
         adHocMinor = try c.decodeIfPresent(Int.self, forKey: .adHocMinor) ?? 0
         bonusMinor = try c.decodeIfPresent(Int.self, forKey: .bonusMinor) ?? max(0, adHocMinor)
@@ -989,11 +1009,21 @@ struct RewardWeek: Identifiable, Equatable, Codable, Sendable {
 }
 
 enum RewardLedger {
+    /// Weeks that ended before negative balances existed stopped at zero, and must not turn into debts now.
+    private static let debtsCarryFrom = "2026-12-24"
+
+    static func carriesDebt(week: String, household: Household) -> Bool {
+        household.rules.lastDay(ofWeek: week) >= debtsCarryFrom
+    }
+
+    /// Without a `household`, every week stands alone and stops at zero.
     static func weeks(
         submissions: [Submission],
         payouts: [RewardPayout],
         deductions: [RewardDeduction] = [],
-        adHocRewards: [AdHocReward] = []
+        adHocRewards: [AdHocReward] = [],
+        household: Household? = nil,
+        now: Date = Date()
     ) -> [RewardWeek] {
         struct Key: Hashable {
             let uid: String
@@ -1059,43 +1089,52 @@ enum RewardLedger {
                 grouped[key] = Bucket()
             }
         }
-        return grouped.map { key, totals in
-            let payout = payoutByKey[key]
-            let earned = max(0, totals.approved + totals.adHoc - totals.deducted)
-            let netApproved = max(0, earned - totals.earlyPaid)
-            let approved: Int
-            let mismatch: Bool
-            if let paidMinor = payout?.paidMinor {
-                approved = paidMinor
-                mismatch = false
-            } else if payout?.state == "prepared", let lockedMinor = payout?.lockedMinor {
-                approved = lockedMinor
-                mismatch = lockedMinor != netApproved
-            } else {
-                approved = netApproved
-                mismatch = false
+        let currentWeek = household.map { $0.week(containing: now) }
+        var result: [RewardWeek] = []
+        for (uid, keys) in Dictionary(grouping: grouped.keys, by: \.uid) {
+            var carried = 0
+            func add(_ week: String) {
+                let key = Key(uid: uid, week: week)
+                let totals = grouped[key] ?? Bucket()
+                let payout = payoutByKey[key]
+                let carriesDebt = household.map { Self.carriesDebt(week: week, household: $0) } ?? false
+                let carriedIn = carriesDebt ? carried : 0
+                let net = totals.approved + totals.adHoc - totals.deducted + carriedIn
+                let earned = carriesDebt ? net : max(0, net)
+                let left = earned - totals.earlyPaid
+                let settled = payout?.paidMinor ?? (payout?.state == "prepared" ? payout?.lockedMinor : nil)
+                // A settled week also passes on any difference from what was paid, so changing an older week later evens out.
+                carried = carriesDebt ? (settled.map { left - $0 } ?? min(0, left)) : 0
+                result.append(RewardWeek(
+                    id: "\(week)_\(uid)",
+                    uid: uid,
+                    week: week,
+                    approvedMinor: settled ?? max(0, left),
+                    earnedMinor: earned,
+                    carriedMinor: carriedIn,
+                    carriesDebt: carriesDebt,
+                    earlyPaidMinor: totals.earlyPaid,
+                    adHocMinor: totals.adHoc,
+                    bonusMinor: totals.bonus,
+                    deductedMinor: totals.deducted,
+                    negativeAdHocMinor: totals.negativeAdHoc,
+                    hasRecordedActivity: totals.hasActivity,
+                    pendingMinor: totals.pending,
+                    pendingCount: totals.pendingCount,
+                    paidAt: payout?.paidAt,
+                    paidMinor: payout?.paidMinor,
+                    payoutId: payout?.payoutId,
+                    paidMethod: payout?.paidAt != nil ? payout?.paymentMethod : nil,
+                    // When balances carry over, a difference from the locked amount moves to the next week instead of blocking payment.
+                    hasBalanceMismatch: !carriesDebt && payout?.paidMinor == nil && settled != nil && settled != max(0, left)
+                ))
             }
-            return RewardWeek(
-                id: "\(key.week)_\(key.uid)",
-                uid: key.uid,
-                week: key.week,
-                approvedMinor: approved,
-                earnedMinor: earned,
-                earlyPaidMinor: totals.earlyPaid,
-                adHocMinor: totals.adHoc,
-                bonusMinor: totals.bonus,
-                deductedMinor: totals.deducted,
-                negativeAdHocMinor: totals.negativeAdHoc,
-                hasRecordedActivity: totals.hasActivity,
-                pendingMinor: totals.pending,
-                pendingCount: totals.pendingCount,
-                paidAt: payout?.paidAt,
-                paidMinor: payout?.paidMinor,
-                payoutId: payout?.payoutId,
-                paidMethod: payout?.paidAt != nil ? payout?.paymentMethod : nil,
-                hasBalanceMismatch: mismatch
-            )
+            let weeks = keys.map(\.week).sorted()
+            weeks.forEach(add)
+            // Keeps a debt in view while the member has nothing else in the current week.
+            if carried != 0, let currentWeek, let last = weeks.last, last < currentWeek { add(currentWeek) }
         }
+        return result
         .sorted { ($0.week, $0.uid) > ($1.week, $1.uid) }
     }
 }
@@ -1108,17 +1147,21 @@ struct RewardSummary: Equatable, Sendable {
     var thisWeekEarnedMinor = 0
     var thisWeekPaidMinor = 0
     var paidMinor = 0
-    private var overpaidMinor = 0
+    /// What the member owes the family right now.
+    var debtMinor = 0
+    private(set) var totalMinor = 0
+    var thisWeekHeadlineMinor: Int { debtMinor > 0 ? -debtMinor : thisWeekEarnedMinor }
     var owedMinor: Int { readyToPayMinor + awaitingReviewClosedMinor + thisWeekMinor }
-    var totalMinor: Int { owedMinor + paidMinor - overpaidMinor }
 
     init(weeks: [RewardWeek], currentWeek: String? = nil) {
         for week in weeks {
             paidMinor += week.earlyPaidMinor
-            overpaidMinor += week.overpaidMinor
+            // Each week also includes what earlier weeks passed on, which was counted there.
+            totalMinor += week.earnedMinor - week.carriedMinor
             if let currentWeek, week.week >= currentWeek {
                 thisWeekEarnedMinor += week.earnedMinor
                 thisWeekPaidMinor += week.earlyPaidMinor
+                debtMinor += week.owesMinor
             }
             if week.paidAt != nil {
                 paidMinor += week.paidMinor ?? week.approvedMinor

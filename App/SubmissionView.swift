@@ -754,9 +754,10 @@ struct AdminCompletedChoresView: View {
                                     submissions: filteredSubmissions,
                                     payouts: [],
                                     deductions: filteredDeductions,
-                                    adHocRewards: filteredAdHoc
+                                    adHocRewards: filteredAdHoc,
+                                    household: household
                                 )
-                                let netSum = ledgerWeeks.reduce(0) { $0 + $1.earnedMinor }
+                                let netSum = ledgerWeeks.reduce(0) { $0 + $1.earnedMinor - $1.carriedMinor }
                                 LabeledContent("Net rewards", value: household.money(netSum))
                                     .bold()
                             }
@@ -864,7 +865,7 @@ struct AdminCompletedChoresView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { reward in
-            Text("Reversing “\(reward.reason)” (\(household.signedMoney(reward.amountMinor))) records a reversal in \(store.name(for: reward.uid))’s history so both entries stay visible.")
+            Text(reward.reversalMessage(memberName: store.name(for: reward.uid), household: household))
         }
         .alert(
             "Action failed",
@@ -884,6 +885,15 @@ struct AdHocRewardActivityRow: View {
     let givenByName: String?
 
     var body: some View {
+        if let incidentID = reward.incidentId {
+            NavigationLink { IncidentDetails(household: household, incidentID: incidentID) } label: { row }
+        } else {
+            row
+        }
+    }
+
+    @ViewBuilder
+    private var row: some View {
         let isPositive = reward.amountMinor >= 0
         let accent: Color = reward.isReversed ? .secondary : (isPositive ? .green : .red)
         VStack(alignment: .leading, spacing: 5) {
@@ -943,7 +953,7 @@ struct AdHocRewardActivityRow: View {
     }
 
     private func rewardBadge(isPositive: Bool, accent: Color) -> some View {
-        let label = reward.isReversed ? "Reversed" : (isPositive ? "Bonus" : "Deduction")
+        let label = reward.isReversed ? "Reversed" : reward.isTransfer ? "Transfer" : (isPositive ? "Bonus" : "Deduction")
         return Text(label)
             .font(.caption2.weight(.semibold))
             .lineLimit(1)
@@ -2130,7 +2140,7 @@ private struct FullscreenProofViewer: View {
     }
 }
 
-private struct ZoomablePhotoView: View {
+struct ZoomablePhotoView: View {
     let image: UIImage
     let label: String
     @State private var scale: CGFloat = 1
@@ -2446,7 +2456,7 @@ private struct PhotoSideSection: View {
     }
 }
 
-private enum PhotoEncoding {
+enum PhotoEncoding {
     static let dimension = 1_280
 
     static func thumbnail(_ data: Data) throws -> UIImage {
@@ -2482,7 +2492,7 @@ private enum PhotoEncoding {
     }
 }
 
-private struct CameraPicker: UIViewControllerRepresentable {
+struct CameraPicker: UIViewControllerRepresentable {
     let result: (UIImage?) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(result: result) }
@@ -2514,7 +2524,26 @@ private extension String {
     var isBlank: Bool { trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 }
 
-private extension Household {
+extension Household {
+    /// Common whole amounts to offer as one-tap choices.
+    var quickAmountMajors: [Int] {
+        switch currency.uppercased() {
+        case "EGP", "INR", "TRY", "MXN", "ZAR", "PHP", "THB":
+            [10, 20, 50, 100]
+        case "JPY", "KRW":
+            [100, 200, 500, 1000]
+        case "SAR", "AED", "QAR":
+            [5, 10, 20, 50]
+        default:
+            [1, 2, 5, 10]
+        }
+    }
+
+    /// An amount as it would be typed into a text field.
+    func amountText(_ minor: Int) -> String {
+        (Decimal(minor) / scale).formatted(.number.grouping(.never))
+    }
+
     func completionTime(_ date: Date) -> String {
         let formatter = DateFormatter()
         formatter.dateStyle = .medium

@@ -54,6 +54,8 @@ final class ChoresStore: ObservableObject {
     @Published private(set) var weeks: [RewardWeek] = []
     @Published private(set) var deductions: [RewardDeduction] = []
     @Published private(set) var adHocRewards: [AdHocReward] = []
+    /// Every report for admins. For members, the ones they're part of.
+    @Published private(set) var incidents: [Incident] = []
     @Published private(set) var members: [Member] = []
     @Published private(set) var formerMembers: [Member] = []
     @Published private(set) var draftChoreIDs: Set<String> = []
@@ -590,6 +592,54 @@ final class ChoresStore: ObservableObject {
         applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
     }
 
+    func createIncident(_ draft: IncidentDraft) async throws {
+        let token = sessionGeneration
+        let snapshot = try await backend.createIncident(draft)
+        guard sessionGeneration == token else { return }
+        applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
+    }
+
+    func reviewIncident(incidentId: String, approvedMinor: Int?, comment: String?) async throws {
+        let token = sessionGeneration
+        let snapshot = try await backend.reviewIncident(incidentId: incidentId, approvedMinor: approvedMinor, comment: comment)
+        guard sessionGeneration == token else { return }
+        applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
+    }
+
+    /// Without bonuses that one member paid another, which are only stored alongside.
+    var misbehaviors: [Incident] { incidents.filter { $0.category != .bonus } }
+
+    /// The transfer an approved incident made. Members only see their own side of it.
+    func transfer(for incident: Incident) -> AdHocReward? {
+        adHocRewards.first { $0.incidentId == incident.id }
+    }
+
+    /// A member's balance for a week, as it would be with `change` added.
+    func balance(of uid: String, week: String, adding change: Int) -> Int {
+        guard let snapshot = lastKnownSnapshot else { return 0 }
+        let extra = AdHocReward(
+            id: "preview", uid: uid, reason: "", amountMinor: change, occurredAt: Date(), week: week, createdByUid: ""
+        )
+        return RewardLedger.weeks(
+            submissions: snapshot.submissions.filter { $0.uid == uid },
+            payouts: snapshot.payouts.filter { $0.uid == uid },
+            deductions: snapshot.deductions.filter { $0.uid == uid },
+            adHocRewards: snapshot.adHocRewards.filter { $0.uid == uid } + [extra],
+            household: snapshot.household
+        ).first { $0.week == week }?.balanceMinor ?? 0
+    }
+
+    var pendingReviewCount: Int {
+        submissions.filter { $0.status == .pending }.count + incidents.filter { $0.status == .pending }.count
+    }
+
+    /// Active members who earn rewards. Unlike `members`, it includes the others when a member is signed in.
+    var earningMembers: [Member] {
+        allMembersByID.values
+            .filter { $0.active && !$0.isAdmin }
+            .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
+    }
+
     func review(
         submissionId: String,
         status: SubmissionStatus,
@@ -826,8 +876,12 @@ final class ChoresStore: ObservableObject {
 
         let previousBaseline = lastKnownSnapshot
             ?? (backend.supportsSharing ? HouseholdCacheStore.shared.load(uid: snapshot.uid)?.snapshot : nil)
-        if notifyChanges && !offline, let previousBaseline {
-            let events = HouseholdChangeDetector.detect(previous: previousBaseline, current: snapshot)
+        if !offline, let previousBaseline {
+            // Saving something can bring in a report that just arrived, which would otherwise never be announced.
+            let events = HouseholdChangeDetector.detect(previous: previousBaseline, current: snapshot).filter {
+                if case .incident = $0.route { return true }
+                return notifyChanges
+            }
             if !events.isEmpty && backend.supportsSharing {
                 let task = Task { @MainActor in
                     await HouseholdNotificationManager.shared.post(events: events)
@@ -885,8 +939,12 @@ final class ChoresStore: ObservableObject {
             submissions: visibleSubmissions,
             payouts: visiblePayouts,
             deductions: visibleDeductions,
-            adHocRewards: visibleAdHoc
+            adHocRewards: visibleAdHoc,
+            household: snapshot.household
         )
+        incidents = snapshot.incidents
+            .filter { snapshot.member.isAdmin || $0.involves(snapshot.uid) }
+            .sorted { $0.createdAt > $1.createdAt }
 
         if snapshot.member.isAdmin {
             members = activeMembers.sorted {
@@ -903,7 +961,7 @@ final class ChoresStore: ObservableObject {
         removeSentDrafts(uid: snapshot.uid, submissions: snapshot.submissions)
         refreshDrafts()
         if backend.supportsSharing {
-            let pendingCount = submissions.filter { $0.status == .pending }.count
+            let pendingCount = pendingReviewCount
             let isAdminUser = snapshot.member.isAdmin
             let badgeTask = Task { @MainActor in
                 await HouseholdNotificationManager.shared.updateBadge(
@@ -934,6 +992,7 @@ final class ChoresStore: ObservableObject {
         weeks = []
         deductions = []
         adHocRewards = []
+        incidents = []
         members = []
         formerMembers = []
         allMembersByID = [:]

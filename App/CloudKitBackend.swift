@@ -12,6 +12,7 @@ struct HouseholdSnapshot: Equatable, Codable, Sendable {
     let payouts: [RewardPayout]
     let deductions: [RewardDeduction]
     let adHocRewards: [AdHocReward]
+    let incidents: [Incident]
 
     init(
         uid: String,
@@ -23,7 +24,8 @@ struct HouseholdSnapshot: Equatable, Codable, Sendable {
         submissions: [Submission],
         payouts: [RewardPayout],
         deductions: [RewardDeduction] = [],
-        adHocRewards: [AdHocReward] = []
+        adHocRewards: [AdHocReward] = [],
+        incidents: [Incident] = []
     ) {
         self.uid = uid
         self.household = household
@@ -35,6 +37,7 @@ struct HouseholdSnapshot: Equatable, Codable, Sendable {
         self.payouts = payouts
         self.deductions = deductions
         self.adHocRewards = adHocRewards
+        self.incidents = incidents
     }
 
     init(from decoder: Decoder) throws {
@@ -49,6 +52,7 @@ struct HouseholdSnapshot: Equatable, Codable, Sendable {
         payouts = try c.decode([RewardPayout].self, forKey: .payouts)
         deductions = try c.decodeIfPresent([RewardDeduction].self, forKey: .deductions) ?? []
         adHocRewards = try c.decodeIfPresent([AdHocReward].self, forKey: .adHocRewards) ?? []
+        incidents = try c.decodeIfPresent([Incident].self, forKey: .incidents) ?? []
     }
 }
 
@@ -155,7 +159,13 @@ protocol HouseholdBackend: AnyObject, Sendable {
         amountMinor: Int,
         occurredAt: Date
     ) async throws -> HouseholdSnapshot
+    /// Undoes a bonus or deduction. For an incident's transfer, both members' entries are undone together.
     func reverseAdHocReward(rewardId: String, reason: String?) async throws -> HouseholdSnapshot
+    /// Sends a member's report for review. When an admin records it, the money moves right away.
+    func createIncident(_ draft: IncidentDraft) async throws -> HouseholdSnapshot
+    /// Approves with a final amount and moves the money, or rejects when `approvedMinor` is nil.
+    func reviewIncident(incidentId: String, approvedMinor: Int?, comment: String?) async throws -> HouseholdSnapshot
+    func incidentEvidence(incidentId: String) async throws -> IncidentEvidence
     func preparePayout(uid: String, week: String, expectedMinor: Int) async throws -> HouseholdSnapshot
     func oneStepPay(uid: String, week: String, expectedMinor: Int, paymentMethod: PayoutMethodKind?) async throws -> HouseholdSnapshot
     func pay(uid: String, week: String, expectedMinor: Int, payoutId: String, paymentMethod: PayoutMethodKind?) async throws -> HouseholdSnapshot
@@ -175,6 +185,7 @@ actor CloudKitBackend: HouseholdBackend {
         static let deduction = "RewardDeduction"
         static let adHocReward = "AdHocReward"
         static let choreDayLock = "ChoreDayLock"
+        static let incident = "Incident"
     }
 
     private static let metadataKeys: [CKRecord.FieldKey] = [
@@ -184,6 +195,7 @@ actor CloudKitBackend: HouseholdBackend {
         "choreId", "status", "completedAt", "submittedAt", "reviewedAt", "reviewedByUid", "week", "revision", "fingerprint", "rejectionReason", "adminComment", "reviewHistoryJson", "originalAmountMinor", "photosPurged", "beforeCapturedAt", "afterCapturedAt", "beforePhotoIds", "afterPhotoIds",
         "reason", "occurredAt", "createdByUid", "isPayment", "reversedAt", "reversedByUid", "reversalReason",
         "state", "payoutId", "lockedMinor", "paidAt", "paidMinor", "paidByUid", "paymentMethod", "touchNonce",
+        "incidentJson",
     ]
 
     nonisolated let supportsSharing = true
@@ -1575,30 +1587,32 @@ actor CloudKitBackend: HouseholdBackend {
                 throw AppError.validation("Only a household admin can reverse rewards.")
             }
 
-            let recID = adHocRewardRecordID(rewardId, zoneID: context.zoneID)
-            let record = try await context.database.record(for: recID)
-            let reward = try parseAdHocReward(record)
-            if reward.isReversed {
-                return try snapshotAfterCommit(saving: [record], deleting: [], context: context)
-            }
-
+            let recIDs = AdHocReward.reversedTogether(with: rewardId).map { adHocRewardRecordID($0, zoneID: context.zoneID) }
             for attempt in 0..<3 {
-                let freshRecord = attempt == 0 ? record : try await context.database.record(for: recID)
-                let freshReward = try parseAdHocReward(freshRecord)
-                if freshReward.isReversed {
-                    return try snapshotAfterCommit(saving: [freshRecord], deleting: [], context: context)
+                var records: [CKRecord] = []
+                for recID in recIDs {
+                    records.append(try await context.database.record(for: recID))
                 }
-                let ledgerRecord = try await prepareOpenLedgerRecord(
-                    uid: freshReward.uid,
-                    week: freshReward.week,
-                    database: context.database,
-                    zoneID: context.zoneID
-                )
-                freshRecord["reversedAt"] = Date() as CKRecordValue
-                freshRecord["reversedByUid"] = context.uid as CKRecordValue
-                freshRecord["reversalReason"] = cleanReason as CKRecordValue?
+                let open = try records.filter { try !parseAdHocReward($0).isReversed }
+                guard !open.isEmpty else {
+                    return try snapshotAfterCommit(saving: records, deleting: [], context: context)
+                }
+                var saving = open
+                let now = Date()
+                for record in open {
+                    let reward = try parseAdHocReward(record)
+                    saving.append(try await prepareOpenLedgerRecord(
+                        uid: reward.uid,
+                        week: reward.week,
+                        database: context.database,
+                        zoneID: context.zoneID
+                    ))
+                    record["reversedAt"] = now as CKRecordValue
+                    record["reversedByUid"] = context.uid as CKRecordValue
+                    record["reversalReason"] = cleanReason as CKRecordValue?
+                }
                 do {
-                    let confirmed = try await saveRecords([freshRecord, ledgerRecord], in: context.database)
+                    let confirmed = try await saveRecords(saving, in: context.database)
                     return try snapshotAfterCommit(saving: confirmed, deleting: [], context: context)
                 } catch let ckError as CKError where attempt < 2 && isRetryableServerConflict(ckError) {
                     continue
@@ -1608,6 +1622,157 @@ actor CloudKitBackend: HouseholdBackend {
         } catch {
             throw mapError(error)
         }
+    }
+
+    // MARK: - Misbehavior incidents
+
+    func createIncident(_ draft: IncidentDraft) async throws -> HouseholdSnapshot {
+        do {
+            let context = try requireContext()
+            let recID = incidentRecordID(draft.id, zoneID: context.zoneID)
+            for attempt in 0..<3 {
+                if let existing = try await fetchOptionalRecord(id: recID, in: context.database) {
+                    try draft.matches(try parseIncident(existing), createdBy: context.uid)
+                    return try await fetchSnapshot(
+                        database: context.database,
+                        zoneID: context.zoneID,
+                        uid: context.uid,
+                        isOwner: context.isOwner,
+                        incremental: true
+                    )
+                }
+                let (household, members) = try await freshMembers(
+                    [context.uid, draft.accusedUid, draft.affectedUid].compactMap { $0 },
+                    context: context
+                )
+                let incident = try draft.incident(by: context.uid, household: household, members: members, now: Date())
+                let record = CKRecord(recordType: RecordType.incident, recordID: recID)
+
+                var tempURLs: [URL] = []
+                defer {
+                    for url in tempURLs { try? FileManager.default.removeItem(at: url) }
+                }
+                for (key, data, type) in [("photoAsset", draft.photo, "jpg"), ("voiceAsset", draft.voice, "m4a")] {
+                    guard let data else { continue }
+                    let url = FileManager.default.temporaryDirectory.appendingPathComponent("incident-\(UUID().uuidString).\(type)")
+                    tempURLs.append(url)
+                    try data.write(to: url, options: [.atomic, .completeFileProtection])
+                    record[key] = CKAsset(fileURL: url)
+                }
+                do {
+                    return try await save(incident, to: record, household: household, members: members, context: context)
+                } catch let ckError as CKError where attempt < 2 && isRetryableServerConflict(ckError) {
+                    continue
+                }
+            }
+            throw AppError.message("Could not save this because of a simultaneous update. Please try again.")
+        } catch {
+            throw mapError(error)
+        }
+    }
+
+    func reviewIncident(incidentId: String, approvedMinor: Int?, comment: String?) async throws -> HouseholdSnapshot {
+        do {
+            let context = try requireContext()
+            for attempt in 0..<3 {
+                let record = try await context.database.record(for: incidentRecordID(incidentId, zoneID: context.zoneID))
+                let incident = try parseIncident(record)
+                let (household, members) = try await freshMembers(
+                    [context.uid, incident.accusedUid, incident.affectedUid].compactMap { $0 },
+                    context: context
+                )
+                let caller = members.first { $0.id == context.uid }
+                guard caller?.active != false else { throw AppError.accessRevoked }
+                guard context.isOwner || caller?.isAdmin == true else {
+                    throw AppError.validation("Only a household admin can review reports.")
+                }
+                let reviewed = try incident.reviewed(
+                    approvedMinor: approvedMinor,
+                    comment: comment,
+                    by: context.uid,
+                    household: household,
+                    now: Date()
+                )
+                do {
+                    return try await save(reviewed, to: record, household: household, members: members, context: context)
+                } catch let ckError as CKError where attempt < 2 && isRetryableServerConflict(ckError) {
+                    continue
+                }
+            }
+            throw AppError.message("Could not save the decision because of a simultaneous update. Please try again.")
+        } catch {
+            throw mapError(error)
+        }
+    }
+
+    func incidentEvidence(incidentId: String) async throws -> IncidentEvidence {
+        do {
+            let context = try requireContext()
+            let record = try await context.database.record(for: incidentRecordID(incidentId, zoneID: context.zoneID))
+            let incident = try parseIncident(record)
+            guard context.isAdmin || incident.involves(context.uid) else {
+                throw AppError.validation("You cannot view this report.")
+            }
+            func load(_ key: String, expected: Bool) throws -> Data? {
+                guard expected else { return nil }
+                guard let url = (record[key] as? CKAsset)?.fileURL else {
+                    throw AppError.message("The photo or recording could not be downloaded from iCloud.")
+                }
+                return try Data(contentsOf: url)
+            }
+            return IncidentEvidence(
+                photo: try load("photoAsset", expected: incident.hasPhoto),
+                voice: try load("voiceAsset", expected: incident.voiceSeconds != nil)
+            )
+        } catch {
+            throw mapError(error)
+        }
+    }
+
+    private func freshMembers(_ uids: [String], context: Context) async throws -> (Household, [Member]) {
+        let householdRecord = try await context.database.record(
+            for: CKRecord.ID(recordName: "household", zoneID: context.zoneID)
+        )
+        var members: [Member] = []
+        for uid in Set(uids) {
+            if let record = try await fetchOptionalRecord(id: memberRecordID(uid: uid, zoneID: context.zoneID), in: context.database) {
+                members.append(try parseMember(record))
+            }
+        }
+        return (try parseHousehold(householdRecord), members)
+    }
+
+    /// Saves the incident together with any money it moves, so one never exists without the other.
+    private func save(
+        _ incident: Incident,
+        to record: CKRecord,
+        household: Household,
+        members: [Member],
+        context: Context
+    ) async throws -> HouseholdSnapshot {
+        record["incidentJson"] = String(decoding: try JSONEncoder().encode(incident), as: UTF8.self) as CKRecordValue
+        var saving = [record]
+        for reward in try incident.transfer(members: members, household: household) {
+            let entry = CKRecord(
+                recordType: RecordType.adHocReward,
+                recordID: adHocRewardRecordID(reward.id, zoneID: context.zoneID)
+            )
+            entry["uid"] = reward.uid as CKRecordValue
+            entry["reason"] = reward.reason as CKRecordValue
+            entry["amountMinor"] = Int64(reward.amountMinor) as CKRecordValue
+            entry["occurredAt"] = reward.occurredAt as CKRecordValue
+            entry["week"] = reward.week as CKRecordValue
+            entry["createdByUid"] = reward.createdByUid as CKRecordValue
+            saving.append(entry)
+            saving.append(try await prepareOpenLedgerRecord(
+                uid: reward.uid,
+                week: reward.week,
+                database: context.database,
+                zoneID: context.zoneID
+            ))
+        }
+        let confirmed = try await saveRecords(saving, in: context.database)
+        return try snapshotAfterCommit(saving: confirmed, deleting: [], context: context)
     }
 
     private func isRetryableServerConflict(_ error: CKError) -> Bool {
@@ -1676,7 +1841,8 @@ actor CloudKitBackend: HouseholdBackend {
             submissions: snapshot.submissions,
             payouts: snapshot.payouts,
             deductions: snapshot.deductions,
-            adHocRewards: snapshot.adHocRewards
+            adHocRewards: snapshot.adHocRewards,
+            household: household
         ).first { $0.uid == uid && $0.week == week }
         return (records, snapshot, target)
     }
@@ -2035,6 +2201,9 @@ actor CloudKitBackend: HouseholdBackend {
         let adHocRewards = records
             .filter { $0.recordType == RecordType.adHocReward }
             .compactMap { try? parseAdHocReward($0) }
+        let incidents = records
+            .filter { $0.recordType == RecordType.incident }
+            .compactMap { try? parseIncident($0) }
         return HouseholdSnapshot(
             uid: uid,
             household: household,
@@ -2045,7 +2214,8 @@ actor CloudKitBackend: HouseholdBackend {
             submissions: submissions,
             payouts: payouts,
             deductions: deductions,
-            adHocRewards: adHocRewards
+            adHocRewards: adHocRewards,
+            incidents: incidents
         )
     }
 
@@ -2333,6 +2503,10 @@ actor CloudKitBackend: HouseholdBackend {
         CKRecord.ID(recordName: "adhoc_\(id)", zoneID: zoneID)
     }
 
+    private func incidentRecordID(_ id: String, zoneID: CKRecordZone.ID) -> CKRecord.ID {
+        CKRecord.ID(recordName: "incident_\(id)", zoneID: zoneID)
+    }
+
     private func stripPrefix(_ prefix: String, from recordName: String) -> String {
         recordName.hasPrefix(prefix) ? String(recordName.dropFirst(prefix.count)) : recordName
     }
@@ -2502,6 +2676,13 @@ actor CloudKitBackend: HouseholdBackend {
             reversedByUid: record["reversedByUid"] as? String,
             reversalReason: record["reversalReason"] as? String
         )
+    }
+
+    private func parseIncident(_ record: CKRecord) throws -> Incident {
+        guard let json = record["incidentJson"] as? String else {
+            throw AppError.message("Misbehavior report data in iCloud is incomplete.")
+        }
+        return try JSONDecoder().decode(Incident.self, from: Data(json.utf8))
     }
 
     private func mapError(_ error: Error) -> Error {

@@ -6,6 +6,7 @@ import UserNotifications
 struct HouseholdView: View {
     private enum HomeRoute: Hashable {
         case submission(id: String)
+        case incident(id: String)
     }
 
     private enum ChoresRoute: Hashable {
@@ -48,7 +49,7 @@ struct HouseholdView: View {
     }
 
     var body: some View {
-        let pendingCount = liveIsAdmin ? store.submissions.filter { $0.status == .pending }.count : 0
+        let pendingCount = liveIsAdmin ? store.pendingReviewCount : 0
         let tabSurface = themeManager.theme.canvas(for: colorScheme)
 
         TabView(selection: $selectedTab) {
@@ -70,6 +71,8 @@ struct HouseholdView: View {
                                 submissionID: id,
                                 reviewing: liveIsAdmin
                             )
+                        case .incident(let id):
+                            IncidentDetails(household: household, incidentID: id)
                         }
                     }
                 }
@@ -250,6 +253,13 @@ struct HouseholdView: View {
                     return
                 }
                 homePath.append(HomeRoute.submission(id: id))
+            }
+        case .incident(let id):
+            selectedTab = .home
+            pendingRouteTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(settleDelayMs))
+                guard !Task.isCancelled else { return }
+                homePath.append(HomeRoute.incident(id: id))
             }
         case .chore(let id):
             let switchingTab = selectedTab != .chores
@@ -723,8 +733,9 @@ private struct HouseholdSettings: View {
         }
         .sheet(item: $adHocRewardMember) { person in
             NavigationStack {
-                RewardAdjustmentSheet(
+                AdjustmentForm(
                     household: household,
+                    isAdmin: true,
                     initialMemberID: person.id
                 )
             }

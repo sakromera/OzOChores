@@ -984,7 +984,7 @@ final class HouseholdTests: XCTestCase {
 
         // A later deduction can't take back money that was already paid, and doesn't follow the member into the next week
         let deducted = weeks(try await backend.addDeduction(deductionId: "d1", uid: "kid1", reason: "Messy", amountMinor: 1500, occurredAt: monday))
-        XCTAssertEqual(deducted["2026-04-05"]?.overpaidMinor, 1500)
+        XCTAssertEqual(deducted["2026-04-05"]?.owesMinor, 1500)
         XCTAssertEqual(deducted["2026-04-05"]?.approvedMinor, 0)
         XCTAssertEqual(RewardSummary(weeks: Array(deducted.values), currentWeek: "2026-04-05").totalMinor, 3500)
         backend.nowProvider = { nextWeek }
@@ -999,7 +999,7 @@ final class HouseholdTests: XCTestCase {
         // The week ended minutes ago, which doesn't matter as long as it isn't closed.
         do { _ = try await pay("p2", 5000); XCTFail("Expected a warning about the changed balance") } catch {}
         let sentInFull = try await pay("p2", 5000, sawLeft: 3500)
-        XCTAssertEqual(sentInFull?.overpaidMinor, 1500)
+        XCTAssertEqual(sentInFull?.owesMinor, 1500)
         _ = try await backend.removeDeduction(deductionId: "p2")
         let repaid = try await pay("p3", 3500)
         XCTAssertEqual(repaid?.isSettledEarly, true)
@@ -1009,6 +1009,273 @@ final class HouseholdTests: XCTestCase {
         XCTAssertEqual(closed.payouts.first { $0.week == "2026-04-05" }?.paidMinor, 0)
         let purged = try await backend.purgePaidWeekPhotos(uid: "kid1", week: "2026-04-05")
         XCTAssertEqual(purged.submissions.first { $0.id == "s1" }?.photosPurged, true)
+    }
+
+    private func incidentDraft(
+        _ id: String, accused: String = "kid1", affected: String? = "kid2", amount: Int = 2000,
+        note: String? = "Took my bike", photo: Data? = nil, voice: Data? = nil, at date: Date
+    ) -> IncidentDraft {
+        IncidentDraft(id: id, accusedUid: accused, affectedUid: affected, category: .tookOrBroke, note: note, photo: photo,
+                      voice: voice, voiceSeconds: 4, amountMinor: amount, occurredAt: date)
+    }
+
+    private func ledger(_ snapshot: HouseholdSnapshot, _ uid: String, now: Date) -> [String: RewardWeek] {
+        Dictionary(uniqueKeysWithValues: RewardLedger.weeks(
+            submissions: snapshot.submissions, payouts: snapshot.payouts, deductions: snapshot.deductions,
+            adHocRewards: snapshot.adHocRewards, household: snapshot.household, now: now
+        ).filter { $0.uid == uid }.map { ($0.week, $0) })
+    }
+
+    func testIncidentReportReviewMovesTheFinalAmountOnceAndUndoesBothSides() async throws {
+        let now = try Date("2027-01-04T12:00:00Z", strategy: .iso8601)
+        let week = "2027-01-03"
+        let (backend, _) = try await makePaidFamily(startingAt: now)
+        backend.addMember(uid: "kid2", displayName: "Maya")
+        backend.addMember(uid: "kid3", displayName: "Sam")
+        func assertRefused(_ reason: String, line: UInt = #line, _ work: () async throws -> Any) async {
+            do { _ = try await work(); XCTFail("Expected refusal: \(reason)", line: line) } catch {
+                XCTAssertTrue(error.localizedDescription.contains(reason), error.localizedDescription, line: line)
+            }
+        }
+        let photo = makeJPEG(color: .systemRed)
+        let voice = Data([0, 0, 0, 24]) + Data("ftypM4A ".utf8)
+
+        // Members can only report what happened to them, about another member
+        backend.switchUser(uid: "kid2")
+        await assertRefused("happened to you") { try await backend.createIncident(self.incidentDraft("x", affected: "kid3", at: now)) }
+        await assertRefused("two different") { try await backend.createIncident(self.incidentDraft("x", accused: "kid2", at: now)) }
+        await assertRefused("isn’t an active member") { try await backend.createIncident(self.incidentDraft("x", accused: "admin", at: now)) }
+        await assertRefused("Record it again") { try await backend.createIncident(self.incidentDraft("x", voice: Data("nope".utf8), at: now)) }
+
+        // A report moves nothing yet. A retry is recognized, and a changed report under the same ID isn't lost silently
+        let report = incidentDraft("i1", photo: photo, voice: voice, at: now)
+        _ = try await backend.createIncident(report)
+        let reported = try await backend.createIncident(report)
+        XCTAssertEqual(reported.incidents.map(\.status), [.pending])
+        XCTAssertTrue(reported.adHocRewards.isEmpty)
+        await assertRefused("already saved") { try await backend.createIncident(self.incidentDraft("i1", amount: 9000, at: now)) }
+        await assertRefused("Only a household admin") { try await backend.reviewIncident(incidentId: "i1", approvedMinor: 2000, comment: nil) }
+
+        // Both members involved can open the proof, but not other members
+        backend.switchUser(uid: "kid1")
+        let evidence = try await backend.incidentEvidence(incidentId: "i1")
+        XCTAssertEqual([evidence.photo, evidence.voice], [photo, voice])
+        backend.switchUser(uid: "kid3")
+        await assertRefused("cannot view") { try await backend.incidentEvidence(incidentId: "i1") }
+
+        // The admin's amount counts, not the estimate, and it can't be decided twice
+        backend.switchUser(uid: "admin")
+        await assertRefused("greater than zero") { try await backend.reviewIncident(incidentId: "i1", approvedMinor: 0, comment: nil) }
+        let approved = try await backend.reviewIncident(incidentId: "i1", approvedMinor: 1500, comment: "Give it back")
+        XCTAssertEqual(ledger(approved, "kid1", now: now)[week]?.balanceMinor, -1500)
+        XCTAssertEqual(ledger(approved, "kid2", now: now)[week]?.balanceMinor, 1500)
+        XCTAssertEqual(approved.adHocRewards.compactMap(\.incidentId), ["i1", "i1"])
+        await assertRefused("already approved") { try await backend.reviewIncident(incidentId: "i1", approvedMinor: nil, comment: nil) }
+
+        // Undoing one side undoes the other
+        let entry = try XCTUnwrap(approved.adHocRewards.first)
+        let undone = try await backend.reverseAdHocReward(rewardId: entry.id, reason: "Mistake")
+        XCTAssertEqual(undone.adHocRewards.filter(\.isReversed).count, 2)
+        XCTAssertEqual(ledger(undone, "kid1", now: now)[week]?.balanceMinor, 0)
+        XCTAssertEqual(ledger(undone, "kid2", now: now)[week]?.balanceMinor, 0)
+
+        // What an admin records moves money right away, even for something that happened in an earlier week
+        let recorded = try await backend.createIncident(incidentDraft("i2", amount: 700, at: now))
+        XCTAssertEqual(recorded.incidents.first { $0.id == "i2" }?.status, .approved)
+        XCTAssertEqual(ledger(recorded, "kid2", now: now)[week]?.balanceMinor, 700)
+
+        // Rejecting moves nothing and follows the comment rule. Someone who left can't be charged
+        backend.switchUser(uid: "kid2")
+        _ = try await backend.createIncident(incidentDraft("i3", at: now))
+        _ = try await backend.createIncident(incidentDraft("i4", accused: "kid3", at: now))
+        backend.switchUser(uid: "admin")
+        _ = try await backend.updateHouseholdRules([.requireRejectionComment(true)])
+        await assertRefused("explaining the rejection") { try await backend.reviewIncident(incidentId: "i3", approvedMinor: nil, comment: " ") }
+        let rejected = try await backend.reviewIncident(incidentId: "i3", approvedMinor: nil, comment: "Both of you did it")
+        XCTAssertEqual(rejected.incidents.first { $0.id == "i3" }?.status, .rejected)
+        XCTAssertEqual(rejected.adHocRewards.count, 4)
+        _ = try await backend.removeMember(memberId: "kid3")
+        await assertRefused("Sam isn’t an active member") { try await backend.reviewIncident(incidentId: "i4", approvedMinor: 100, comment: nil) }
+        let afterRemoval = try await backend.refresh()
+        XCTAssertEqual(afterRemoval.incidents.first { $0.id == "i4" }?.status, .pending)
+    }
+
+    func testDeductionWithNoRecipientCountsWhenItHappenedAndIsUndoneAlone() async throws {
+        let first = try Date("2027-01-04T12:00:00Z", strategy: .iso8601), second = first.addingTimeInterval(7 * 86_400)
+        let (backend, approve) = try await makePaidFamily(startingAt: first)
+        let approved = try await approve("s1", first)
+        backend.nowProvider = { second }
+
+        // Only an admin can take money without giving it to someone
+        backend.switchUser(uid: "kid1")
+        do { _ = try await backend.createIncident(incidentDraft("x", affected: nil, at: first)); XCTFail("Expected refusal") } catch {}
+        backend.switchUser(uid: "admin")
+
+        // It works with one child, and counts in the week it happened so last week's pay can still be lowered
+        let deducted = try await backend.createIncident(incidentDraft("i1", affected: nil, note: "Broke\nthe lamp", at: first))
+        let entry = try XCTUnwrap(deducted.adHocRewards.first)
+        XCTAssertEqual(deducted.adHocRewards.count, 1)
+        XCTAssertEqual([entry.week, entry.reason, entry.incidentId], ["2027-01-03", "Took or broke something · Broke the lamp", "i1"])
+        XCTAssertFalse(entry.isTransfer)
+        XCTAssertEqual(ledger(deducted, "kid1", now: second)["2027-01-03"]?.approvedMinor, 3000)
+
+        // The member and other admins each hear about it once
+        func snapshot(_ uid: String, role: String, _ from: HouseholdSnapshot) -> HouseholdSnapshot {
+            HouseholdSnapshot(uid: uid, household: from.household, member: Member(id: uid, displayName: uid, role: role), isOwner: false,
+                              members: from.members, chores: from.chores, submissions: from.submissions, payouts: from.payouts,
+                              adHocRewards: from.adHocRewards, incidents: from.incidents)
+        }
+        let amount = deducted.household.money(2000)
+        for (uid, role, title) in [("kid1", "member", "Reward deduction: -\(amount)"), ("mom", "admin", "\(amount) deducted from Omar")] {
+            let events = HouseholdChangeDetector.detect(previous: snapshot(uid, role: role, approved), current: snapshot(uid, role: role, deducted))
+            XCTAssertEqual(events.map(\.title), [title])
+        }
+
+        let undone = try await backend.reverseAdHocReward(rewardId: entry.id, reason: nil)
+        XCTAssertEqual(undone.adHocRewards.map(\.isReversed), [true])
+        XCTAssertEqual(ledger(undone, "kid1", now: second)["2027-01-03"]?.approvedMinor, 5000)
+
+        // A paid week can't be changed, and a refused deduction leaves nothing behind
+        _ = try await backend.oneStepPay(uid: "kid1", week: "2027-01-03", expectedMinor: 5000)
+        do { _ = try await backend.createIncident(incidentDraft("i2", affected: nil, at: first)); XCTFail("Expected refusal") } catch {}
+        let afterRefusal = try await backend.refresh()
+        XCTAssertEqual(afterRefusal.incidents.map(\.id), ["i1"])
+    }
+
+    func testBonusPaidByAnotherMemberMovesMoneyAndIsNotAMisbehavior() async throws {
+        let now = try Date("2027-01-04T12:00:00Z", strategy: .iso8601), week = "2027-01-03"
+        let (backend, _) = try await makePaidFamily(startingAt: now)
+        backend.addMember(uid: "kid2", displayName: "Maya")
+        func bonus(_ id: String, from payer: String, to member: String?) -> IncidentDraft {
+            IncidentDraft(id: id, accusedUid: payer, affectedUid: member, category: .bonus, note: "Helped with homework", photo: nil,
+                          voice: nil, voiceSeconds: 0, amountMinor: 500, occurredAt: now)
+        }
+        // A member can't take a bonus from someone else, and one the family pays isn't a transfer
+        backend.switchUser(uid: "kid2")
+        do { _ = try await backend.createIncident(bonus("x", from: "kid1", to: "kid2")); XCTFail("Expected refusal") } catch {}
+        backend.switchUser(uid: "admin")
+        do { _ = try await backend.createIncident(bonus("x", from: "kid1", to: nil)); XCTFail("Expected refusal") } catch {}
+
+        let before = try await backend.refresh()
+        let given = try await backend.createIncident(bonus("b1", from: "kid1", to: "kid2"))
+        XCTAssertEqual(ledger(given, "kid1", now: now)[week]?.balanceMinor, -500)
+        XCTAssertEqual(ledger(given, "kid2", now: now)[week]?.balanceMinor, 500)
+        XCTAssertEqual(Set(given.adHocRewards.map(\.reason)), ["Helped with homework · to Maya", "Helped with homework · from Omar"])
+
+        func asMember(_ snapshot: HouseholdSnapshot) -> HouseholdSnapshot {
+            HouseholdSnapshot(uid: "kid2", household: snapshot.household, member: Member(id: "kid2", displayName: "Maya", role: "member"),
+                              isOwner: false, members: snapshot.members, chores: snapshot.chores, submissions: [], payouts: [],
+                              adHocRewards: snapshot.adHocRewards, incidents: snapshot.incidents)
+        }
+        let events = HouseholdChangeDetector.detect(previous: asMember(before), current: asMember(given))
+        XCTAssertEqual(events.map(\.body), ["Helped with homework"])
+
+        let undone = try await backend.reverseAdHocReward(rewardId: try XCTUnwrap(given.adHocRewards.first).id, reason: nil)
+        XCTAssertEqual(undone.adHocRewards.filter(\.isReversed).count, 2)
+        // Undone before Maya's phone synced, so it's never announced as money she got
+        let late = HouseholdChangeDetector.detect(previous: asMember(before), current: asMember(undone))
+        XCTAssertEqual(late.map(\.title), ["Ad-hoc reward reversed"])
+    }
+
+    func testDebtCarriesIntoLaterWeeksAndEvensOutWhenAnOlderWeekChanges() async throws {
+        let first = try Date("2027-01-04T12:00:00Z", strategy: .iso8601)
+        let second = first.addingTimeInterval(7 * 86_400), third = second.addingTimeInterval(7 * 86_400)
+        let fourth = third.addingTimeInterval(7 * 86_400)
+        let (backend, approve) = try await makePaidFamily(startingAt: first)
+
+        // Owing 3000 with nothing else recorded stays in view in the next week
+        _ = try await approve("s1", first)
+        let owing = try await backend.addDeduction(deductionId: "d1", uid: "kid1", reason: "Broke it", amountMinor: 8000, occurredAt: first)
+        XCTAssertEqual(ledger(owing, "kid1", now: first)["2027-01-03"]?.balanceMinor, -3000)
+        let quiet = ledger(owing, "kid1", now: second)
+        XCTAssertEqual(quiet["2027-01-10"]?.balanceMinor, -3000)
+        XCTAssertEqual(quiet["2027-01-03"]?.approvedMinor, 0)
+        let debt = RewardSummary(weeks: Array(quiet.values), currentWeek: "2027-01-10")
+        XCTAssertEqual([debt.debtMinor, debt.owedMinor, debt.totalMinor], [3000, 0, -3000])
+
+        // It comes out of what's earned next, and only the rest can be paid
+        backend.nowProvider = { second }
+        _ = try await approve("s2", second)
+        backend.nowProvider = { third }
+        do {
+            _ = try await backend.oneStepPay(uid: "kid1", week: "2027-01-10", expectedMinor: 5000)
+            XCTFail("Expected the debt to be taken off first")
+        } catch {}
+        let paid = try await backend.oneStepPay(uid: "kid1", week: "2027-01-10", expectedMinor: 2000)
+        XCTAssertNil(ledger(paid, "kid1", now: third)["2027-01-17"])
+
+        // Forgiving the old deduction later gives back both what that week earned and what was taken from the next one
+        let forgiven = try await backend.removeDeduction(deductionId: "d1")
+        let evened = ledger(forgiven, "kid1", now: third)
+        XCTAssertEqual(evened["2027-01-03"]?.approvedMinor, 5000)
+        XCTAssertEqual(evened["2027-01-17"]?.approvedMinor, 3000)
+        XCTAssertEqual(RewardSummary(weeks: Array(evened.values), currentWeek: "2027-01-17").totalMinor, 10000)
+
+        // A week locked before an older one changed is still paid as locked, and the difference moves on
+        let locked = RewardPayout(id: "2027-01-10_kid1", uid: "kid1", week: "2027-01-10", state: "prepared", payoutId: "x",
+                                  lockedMinor: 2000, paidAt: nil, paidMinor: nil)
+        let whileLocked = Dictionary(uniqueKeysWithValues: RewardLedger.weeks(
+            submissions: forgiven.submissions, payouts: [locked], household: forgiven.household, now: third
+        ).map { ($0.week, $0) })
+        XCTAssertEqual(whileLocked["2027-01-10"]?.approvedMinor, 2000)
+        XCTAssertEqual(whileLocked["2027-01-10"]?.hasBalanceMismatch, false)
+        XCTAssertEqual(whileLocked["2027-01-17"]?.approvedMinor, 3000)
+
+        // Money already paid mid-week that's no longer earned is owed too
+        _ = try await approve("s3", third)
+        _ = try await backend.recordEarlyPayment(EarlyPayment(
+            id: "p1", uid: "kid1", week: "2027-01-17", amountMinor: 8000, alreadyPaidMinor: 0, leftMinor: 8000, method: nil
+        ))
+        let overpaid = try await backend.addDeduction(deductionId: "d2", uid: "kid1", reason: "Messy", amountMinor: 1000, occurredAt: third)
+        XCTAssertEqual(ledger(overpaid, "kid1", now: third)["2027-01-17"]?.balanceMinor, -1000)
+        XCTAssertEqual(ledger(overpaid, "kid1", now: fourth)["2027-01-24"]?.balanceMinor, -1000)
+    }
+
+    func testIncidentsNotifyEveryoneInvolvedOnceAndOlderCachesStillLoad() throws {
+        let household = Household(name: "Omera", currency: "EGP", digits: 2, timeZone: "UTC", createdAt: .distantPast, adminUid: "admin")
+        let members = [
+            Member(id: "admin", displayName: "Dad", role: "admin"), Member(id: "mom", displayName: "Mom", role: "admin"),
+            Member(id: "kid1", displayName: "Omar", role: "member"), Member(id: "kid2", displayName: "Maya", role: "member"),
+            Member(id: "kid3", displayName: "Sam", role: "member"),
+        ]
+        let now = Date()
+        func snapshot(_ uid: String, _ incidents: [Incident], _ rewards: [AdHocReward] = []) -> HouseholdSnapshot {
+            HouseholdSnapshot(uid: uid, household: household, member: members.first { $0.id == uid }!, isOwner: uid == "admin",
+                              members: members, chores: [], submissions: [], payouts: [], adHocRewards: rewards, incidents: incidents)
+        }
+        func titles(_ uid: String, from old: HouseholdSnapshot, to new: HouseholdSnapshot) -> [String] {
+            HouseholdChangeDetector.detect(previous: old, current: new).map(\.title)
+        }
+        let pending = try incidentDraft("i1", at: now).incident(by: "kid2", household: household, members: members, now: now)
+        let approved = try pending.reviewed(approvedMinor: 1500, comment: nil, by: "mom", household: household, now: now)
+        let transfer = try approved.transfer(members: members, household: household)
+
+        for (uid, sent) in [("admin", ["Maya reported Omar"]), ("kid1", ["Maya reported you"]), ("kid2", []), ("kid3", [])] {
+            XCTAssertEqual(titles(uid, from: snapshot(uid, []), to: snapshot(uid, [pending])), sent)
+        }
+        let amount = household.money(1500)
+        for (uid, sent) in [
+            ("admin", ["\(amount) moved from Omar to Maya"]), ("mom", []), ("kid1", ["\(amount) went to Maya"]),
+            ("kid2", ["You got \(amount) from Omar"]), ("kid3", []),
+        ] {
+            XCTAssertEqual(titles(uid, from: snapshot(uid, [pending]), to: snapshot(uid, [approved], transfer)), sent)
+        }
+        let undone = transfer.map { $0.reversed(by: "mom", reason: nil, at: now) }
+        for (uid, count) in [("admin", 1), ("kid1", 1), ("kid2", 1), ("kid3", 0)] {
+            XCTAssertEqual(titles(uid, from: snapshot(uid, [approved], transfer), to: snapshot(uid, [approved], undone)).count, count)
+        }
+
+        let undo = HouseholdChangeDetector.detect(
+            previous: snapshot("kid1", [approved], transfer), current: snapshot("kid1", [approved], undone)
+        )
+        let route = AppNotificationRoute.incident(id: "i1")
+        XCTAssertEqual(undo.map(\.route), [route])
+        XCTAssertEqual(AppNotificationRoute.parse(userInfo: route.userInfo(householdKey: "h"), identifier: "x")?.route, route)
+
+        var cached = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot("kid1", [approved]))) as? [String: Any])
+        XCTAssertEqual(try JSONDecoder().decode(HouseholdSnapshot.self, from: JSONSerialization.data(withJSONObject: cached)).incidents, [approved])
+        cached["incidents"] = nil
+        XCTAssertEqual(try JSONDecoder().decode(HouseholdSnapshot.self, from: JSONSerialization.data(withJSONObject: cached)).incidents, [])
     }
 
     func testMidWeekPaymentsNotifyAsPaymentsAndOlderCachesStillLoad() throws {
