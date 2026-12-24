@@ -1314,6 +1314,7 @@ struct ChoreEditor: View {
     let household: Household
     let chore: Chore?
     let template: ChoreTemplate?
+    let offersMarketplace: Bool
     @State private var draftChoreID = UUID().uuidString
     @State private var title: String
     @State private var amount: String
@@ -1322,22 +1323,34 @@ struct ChoreEditor: View {
     @State private var dailyLimitScope: DailyLimitScope
     /// -1 = use admin default (nil); 0 = off; >0 = custom minutes.
     @State private var shortThresholdChoice: Int
+    @State private var choosingTemplate = false
     @State private var operation = OperationStatus()
     @FocusState private var titleFocused: Bool
 
-    init(household: Household, chore: Chore?, template: ChoreTemplate? = nil) {
+    init(household: Household, chore: Chore?, template: ChoreTemplate? = nil, offersMarketplace: Bool = true) {
         self.household = household
         self.chore = chore
         self.template = template
+        self.offersMarketplace = offersMarketplace && chore == nil && template == nil
         let initialMinor = chore?.amountMinor ?? template?.suggestedMinor(for: household)
         _title = State(initialValue: chore?.title ?? template?.title ?? "")
-        _amount = State(initialValue: initialMinor.map {
-            (Decimal($0) / household.scale).formatted(.number.grouping(.never))
-        } ?? "")
+        _amount = State(initialValue: initialMinor.map { Self.amountText($0, household: household) } ?? "")
         _details = State(initialValue: chore?.details ?? template?.instructions ?? "")
         _dailyLimit = State(initialValue: chore != nil ? (chore?.dailyLimit ?? 0) : (template?.dailyLimit ?? 1))
         _dailyLimitScope = State(initialValue: chore?.dailyLimitScope ?? template?.dailyLimitScope ?? .household)
         _shortThresholdChoice = State(initialValue: chore?.shortTaskThresholdMinutes ?? -1)
+    }
+
+    private static func amountText(_ minor: Int, household: Household) -> String {
+        (Decimal(minor) / household.scale).formatted(.number.grouping(.never))
+    }
+
+    private func apply(_ template: ChoreTemplate) {
+        title = template.title
+        amount = Self.amountText(template.suggestedMinor(for: household), household: household)
+        details = template.instructions
+        dailyLimit = template.dailyLimit ?? 1
+        dailyLimitScope = template.dailyLimitScope
     }
 
     var body: some View {
@@ -1351,6 +1364,19 @@ struct ChoreEditor: View {
         }()
         let canSave = !missingTitle && !missingAmount && !operation.busy
         Form {
+            if offersMarketplace {
+                Section {
+                    Button {
+                        titleFocused = false
+                        choosingTemplate = true
+                    } label: {
+                        Label("Choose from Marketplace", systemImage: "storefront.fill")
+                    }
+                    .disabled(operation.busy)
+                } footer: {
+                    Text("Pick one of \(ChoreMarketplaceCatalog.all.count) ready-made chores to fill in this form, or enter your own below.")
+                }
+            }
             Section {
                 TextField("Chore name", text: $title)
                     .focused($titleFocused)
@@ -1414,6 +1440,9 @@ struct ChoreEditor: View {
         .interactiveDismissDisabled(operation.busy)
         .onAppear {
             if chore == nil && template == nil { titleFocused = true }
+        }
+        .sheet(isPresented: $choosingTemplate) {
+            ChoreMarketplaceView(household: household, onSelect: apply)
         }
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(operation.busy) }

@@ -7,10 +7,10 @@ The family admin sets a price for each chore and invites family members using Ap
 ## Using OzOChores on family iPhones
 
 1. Make sure each iPhone is signed in to **iCloud** (Settings → Apple Account → iCloud) and has **OzOChores** installed.
-2. On the family admin’s iPhone, open **OzOChores** and create the household (name, currency, and time zone).
+2. On the family admin’s iPhone, open **OzOChores**, tap **Start a new family**, and enter the names, currency, and time zone.
 3. Add chores and their rewards in the **Chores** tab.
-4. Go to **Family → Tap phones to invite** to add family members using any of three methods:
-   - **In-app proximity tap:** On the member’s iPhone, open OzOChores and tap **Join → Tap phones together to join**, then hold the tops of both iPhones together (or tap **Send now** once connected).
+4. Tap **Invite Member** on **Home** to add family members using any of three methods:
+   - **In-app proximity tap:** On the member’s iPhone, open OzOChores and tap **Join my family → Tap phones together**, then hold the tops of both iPhones together (or tap **Send now** once connected).
    - **AirDrop tap (“Bring Devices Together”) / Messages:** Tap **AirDrop tap or send link** and bring the tops of both iPhones together (even if OzOChores isn’t open on the other iPhone) or send via Messages.
    - **QR code:** Point the other iPhone’s Camera app at the QR code on screen.
 5. Use **Manage iCloud sharing** anytime to view who joined, send private per-person invitations, or remove a member’s access. Note that serverless iCloud zone sharing gives accepted iCloud participants access to the shared household zone, while admin/member roles and per-member views are enforced inside the app.

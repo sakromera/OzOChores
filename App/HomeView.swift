@@ -20,11 +20,7 @@ struct HomeView: View {
     @State private var addingChore = false
     @State private var showingMarketplace = false
     @State private var showingAdjustmentSheet = false
-    @State private var inviteOperation = OperationStatus()
-    @State private var linkInviteSession: LinkInviteSession?
-    @State private var shareSession: ShareSession?
-    @State private var pendingOpenManageSharing = false
-    @State private var activeInviteToken = UUID()
+    @State private var invite = InviteFlow()
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
@@ -63,48 +59,12 @@ struct HomeView: View {
             }
             .environment(\.insideMainTabBar, false)
         }
-        .sheet(item: $linkInviteSession, onDismiss: {
-            if pendingOpenManageSharing {
-                pendingOpenManageSharing = false
-                let inviteToken = activeInviteToken
-                inviteOperation.run {
-                    let (share, container) = try await store.fetchOrCreateShare()
-                    guard activeInviteToken == inviteToken else { return }
-                    shareSession = ShareSession(share: share, container: container)
-                }
-            }
-        }) { invite in
-            AdminInviteSheet(
-                household: household,
-                shareURL: invite.url,
-                onManageSharing: {
-                    pendingOpenManageSharing = true
-                }
-            )
-            .environmentObject(store)
-        }
-        .sheet(item: $shareSession) { session in
-            CloudSharingSheet(
-                share: session.share,
-                container: session.container,
-                householdName: household.name,
-                onSaved: {
-                    Task { await store.refresh() }
-                },
-                onError: { error in
-                    inviteOperation.error = "Could not save iCloud invitation: \(error.localizedDescription)"
-                }
-            )
-        }
+        .inviteSheets(invite, household: household)
         .onChange(of: navigationResetToken) { _, _ in
-            activeInviteToken = UUID()
             addingChore = false
             showingMarketplace = false
             showingAdjustmentSheet = false
-            linkInviteSession = nil
-            shareSession = nil
-            pendingOpenManageSharing = false
-            inviteOperation.error = nil
+            invite.reset()
         }
     }
 
@@ -225,14 +185,14 @@ struct HomeView: View {
                             }
                         }
                         Button {
-                            launchInviteSheet()
+                            invite.start(store)
                         } label: {
                             Label("Tap phones to invite", systemImage: "iphone.radiowaves.left.and.right")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(inviteOperation.busy)
-                        OperationFeedback(status: inviteOperation)
+                        .disabled(invite.operation.busy)
+                        OperationFeedback(status: invite.operation)
                     }
                     .padding(.vertical, 4)
                 }
@@ -287,9 +247,9 @@ struct HomeView: View {
                             subtitle: "Tap phones or QR",
                             systemImage: "iphone.radiowaves.left.and.right",
                             tint: themeManager.theme.secondaryAccent,
-                            disabled: inviteOperation.busy
+                            disabled: invite.operation.busy
                         ) {
-                            launchInviteSheet()
+                            invite.start(store)
                         }
                     } else {
                         QuickActionTile(
@@ -305,8 +265,8 @@ struct HomeView: View {
                 .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                 .listRowBackground(Color.clear)
 
-                if inviteOperation.error != nil {
-                    OperationFeedback(status: inviteOperation)
+                if invite.operation.error != nil {
+                    OperationFeedback(status: invite.operation)
                 }
             }
 
@@ -498,15 +458,6 @@ struct HomeView: View {
         }
         let deds = store.deductions.map(HomeActivityItem.deduction)
         return (subs + adHoc + deds).sorted { $0.date > $1.date }
-    }
-
-    private func launchInviteSheet() {
-        let inviteToken = activeInviteToken
-        inviteOperation.run {
-            let (url, _, _) = try await store.fetchOrCreateLinkShare()
-            guard activeInviteToken == inviteToken else { return }
-            linkInviteSession = LinkInviteSession(url: url)
-        }
     }
 
     // MARK: - Member Home

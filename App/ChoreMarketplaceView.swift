@@ -588,6 +588,8 @@ struct ChoreMarketplaceView: View {
     @Environment(\.dismiss) private var dismiss
     let household: Household
     var onViewAll: (() -> Void)? = nil
+    /// When set, tapping a template hands it back and closes, instead of opening the add form.
+    var onSelect: ((ChoreTemplate) -> Void)? = nil
 
     @State private var selectedCategory: ChoreCategory? = nil
     @State private var searchText = ""
@@ -634,7 +636,7 @@ struct ChoreMarketplaceView: View {
                     .listRowBackground(Color.clear)
                 }
 
-                if !store.chores.isEmpty {
+                if !store.chores.isEmpty && onSelect == nil {
                     Section {
                         HStack(spacing: 10) {
                             Image(systemName: "checkmark.circle.fill")
@@ -657,7 +659,9 @@ struct ChoreMarketplaceView: View {
                         ContentUnavailableView(
                             "No matching chores",
                             systemImage: "magnifyingglass",
-                            description: Text("Try another search term or create a custom chore.")
+                            description: Text(onSelect == nil
+                                ? "Try another search term or create a custom chore."
+                                : "Try another search term, or cancel and enter the chore yourself.")
                         )
                         .listRowBackground(Color.clear)
                     }
@@ -679,11 +683,13 @@ struct ChoreMarketplaceView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { dismiss() }
+                    Button(onSelect == nil ? "Done" : "Cancel") { dismiss() }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Custom", systemImage: "plus") {
-                        creatingCustom = true
+                if onSelect == nil {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Custom", systemImage: "plus") {
+                            creatingCustom = true
+                        }
                     }
                 }
             }
@@ -694,7 +700,7 @@ struct ChoreMarketplaceView: View {
             }
             .sheet(isPresented: $creatingCustom) {
                 NavigationStack {
-                    ChoreEditor(household: household, chore: nil)
+                    ChoreEditor(household: household, chore: nil, offersMarketplace: false)
                 }
             }
         }
@@ -729,7 +735,12 @@ struct ChoreMarketplaceView: View {
         let alreadyAdded = existingTitles.contains(template.title.lowercased())
 
         return Button {
-            customizingTemplate = template
+            if let onSelect {
+                onSelect(template)
+                dismiss()
+            } else {
+                customizingTemplate = template
+            }
         } label: {
             HStack(alignment: .top, spacing: 12) {
                 ZStack {
@@ -778,7 +789,7 @@ struct ChoreMarketplaceView: View {
                                 .background(Color.green.opacity(0.15), in: Capsule())
                                 .foregroundStyle(.green)
                         } else {
-                            Text("Tap to customize & add")
+                            Text(onSelect == nil ? "Tap to customize & add" : "Tap to use")
                                 .font(.caption2.weight(.medium))
                                 .foregroundStyle(.tint)
                         }

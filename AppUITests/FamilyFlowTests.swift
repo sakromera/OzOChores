@@ -8,16 +8,16 @@ final class FamilyFlowTests: XCTestCase {
         app.launchArguments = ["--local"]
         app.launch()
 
-        let createTab = app.buttons["Create as admin"]
-        XCTAssertTrue(createTab.waitForExistence(timeout: 15))
-        createTab.tap()
+        let start = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Start a new family'")).firstMatch
+        XCTAssertTrue(start.waitForExistence(timeout: 15))
+        start.tap()
 
         let name = app.textFields["Your name"]
         XCTAssertTrue(name.waitForExistence(timeout: 10))
         enter("Test Admin", in: name, app: app)
-        let family = app.textFields["Household name"]
+        let family = app.textFields["Family name"]
         enter("Test Family", in: family, app: app)
-        app.buttons["Create household"].tap()
+        app.buttons["Create family"].tap()
 
         let add = app.buttons["Add Chore"]
         XCTAssertTrue(add.waitForExistence(timeout: 15))

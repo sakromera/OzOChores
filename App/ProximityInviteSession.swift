@@ -591,6 +591,92 @@ extension ProximityJoinSession: NISessionDelegate {
     }
 }
 
+/// Opens the invite sheet, then iCloud sharing if the admin asks for it from there.
+@MainActor
+@Observable
+final class InviteFlow {
+    let operation = OperationStatus()
+    fileprivate var linkSession: LinkInviteSession?
+    fileprivate var shareSession: ShareSession?
+    fileprivate var pendingManageSharing = false
+    /// Held until the sharing sheet closes, because an alert can't appear over it.
+    fileprivate var shareSaveError: String?
+    private var token = UUID()
+
+    func start(_ store: ChoresStore) {
+        let current = token
+        operation.run {
+            let (url, _, _) = try await store.fetchOrCreateLinkShare()
+            guard self.token == current else { return }
+            self.linkSession = LinkInviteSession(url: url)
+        }
+    }
+
+    func reset() {
+        token = UUID()
+        linkSession = nil
+        shareSession = nil
+        pendingManageSharing = false
+        shareSaveError = nil
+        operation.error = nil
+    }
+
+    fileprivate func openManageSharingIfPending(_ store: ChoresStore) {
+        guard pendingManageSharing else { return }
+        pendingManageSharing = false
+        let current = token
+        operation.run {
+            let (share, container) = try await store.fetchOrCreateShare()
+            guard self.token == current else { return }
+            self.shareSession = ShareSession(share: share, container: container)
+        }
+    }
+}
+
+private struct InviteSheets: ViewModifier {
+    @EnvironmentObject private var store: ChoresStore
+    @Bindable var flow: InviteFlow
+    let household: Household
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(item: $flow.linkSession, onDismiss: { flow.openManageSharingIfPending(store) }) { invite in
+                AdminInviteSheet(
+                    household: household,
+                    shareURL: invite.url,
+                    onManageSharing: { flow.pendingManageSharing = true }
+                )
+                .environmentObject(store)
+            }
+            .sheet(item: $flow.shareSession, onDismiss: {
+                if let error = flow.shareSaveError {
+                    flow.shareSaveError = nil
+                    flow.operation.error = error
+                }
+            }) { session in
+                CloudSharingSheet(
+                    share: session.share,
+                    container: session.container,
+                    householdName: household.name,
+                    onSaved: {
+                        flow.shareSaveError = nil
+                        Task { await store.refresh() }
+                    },
+                    onError: { error in
+                        flow.shareSaveError = "Could not save iCloud invitation: \(error.localizedDescription)"
+                    }
+                )
+            }
+    }
+}
+
+extension View {
+    /// Attach to a view that stays on screen when the first member joins, so the sheet isn't closed early.
+    func inviteSheets(_ flow: InviteFlow, household: Household) -> some View {
+        modifier(InviteSheets(flow: flow, household: household))
+    }
+}
+
 struct AdminInviteSheet: View {
     @EnvironmentObject private var store: ChoresStore
     @EnvironmentObject private var themeManager: ThemeManager
@@ -677,7 +763,7 @@ struct AdminInviteSheet: View {
                 } header: {
                     Text("In-App Proximity Tap")
                 } footer: {
-                    Text("Open OzOChores on the member’s iPhone, tap Join → Tap phones together, then hold the tops of both iPhones together.")
+                    Text("Open OzOChores on the member’s iPhone, tap Join my family → Tap phones together, then hold the tops of both iPhones together.")
                 }
 
                 Section {
@@ -827,7 +913,7 @@ struct MemberProximityJoinSheet: View {
                             .multilineTextAlignment(.center)
                     }
 
-                    Text("Ask your family admin to open OzOChores and tap Family → Tap phones to invite.")
+                    Text("Ask the parent who set up the family to open OzOChores and tap Invite Member on Home.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)

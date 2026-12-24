@@ -18,6 +18,7 @@ struct RewardsView: View {
     @State private var payoutSetupMember: Member?
     @State private var handoffWeek: RewardWeek?
     @State private var operation = OperationStatus()
+    @State private var invite = InviteFlow()
 
     private var rewardMembers: [Member] {
         var result: [Member] = store.members.filter { !$0.isAdmin }
@@ -52,11 +53,21 @@ struct RewardsView: View {
         let earningMembers = rewardMembers
         Group {
             if isAdmin && earningMembers.isEmpty {
-                ContentUnavailableView(
-                    "No family members yet",
-                    systemImage: "person.2",
-                    description: Text("Family admins review chores and do not accumulate rewards. Invite family members from Home or Settings to track their weekly rewards and payouts.")
-                )
+                let canInvite = store.supportsSharing && store.isOwner
+                ContentUnavailableView {
+                    Label("No family members yet", systemImage: "person.2")
+                } description: {
+                    Text(canInvite
+                        ? "Invite a family member to track their weekly rewards and payouts here."
+                        : "Members’ weekly rewards and payouts show here once the household owner invites them.")
+                } actions: {
+                    if canInvite {
+                        Button("Invite Member", systemImage: "person.badge.plus") { invite.start(store) }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(invite.operation.busy)
+                        if invite.operation.busy { ProgressView() }
+                    }
+                }
             } else {
                 TimelineView(.periodic(from: .now, by: 60)) { context in
                     let current = household.week(containing: context.date)
@@ -606,7 +617,17 @@ struct RewardsView: View {
             .environment(\.insideMainTabBar, false)
             .environmentObject(store)
         }
+        .inviteSheets(invite, household: household)
+        .alert(
+            "Couldn’t open the invite",
+            isPresented: Binding(get: { invite.operation.error != nil }, set: { if !$0 { invite.operation.error = nil } })
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(invite.operation.error ?? "")
+        }
         .onChange(of: navigationResetToken) { _, _ in
+            invite.reset()
             showingAdjustmentSheet = false
             payoutSetupMember = nil
             handoffWeek = nil

@@ -248,10 +248,17 @@ struct OperationFeedback: View {
     }
 }
 
+private enum OnboardingStep: Hashable {
+    case start
+    case join(notFound: Bool)
+}
+
 struct SessionView: View {
     @EnvironmentObject private var store: ChoresStore
     @EnvironmentObject private var shareInbox: ShareInbox
     @Environment(\.scenePhase) private var scenePhase
+    /// Kept here because reloading the session rebuilds the onboarding screens.
+    @State private var onboardingPath: [OnboardingStep] = []
 
     var body: some View {
         Group {
@@ -268,12 +275,14 @@ struct SessionView: View {
                         .buttonStyle(.borderedProminent)
                 }
             case .onboarding:
-                OnboardingView()
+                OnboardingView(path: $onboardingPath)
             case .joining(let household):
                 JoinProfileView(household: household)
+                    .onAppear { onboardingPath = [] }
             case .ready(let household, let member):
                 HouseholdView(household: household, member: member)
                     .environment(\.timeZone, household.zone ?? .gmt)
+                    .onAppear { onboardingPath = [] }
             case .failed(let message):
                 ContentUnavailableView {
                     Label(
@@ -286,7 +295,10 @@ struct SessionView: View {
                     if store.pendingInvite != nil {
                         Button("Retry invite") { Task { await store.retryPendingInvite() } }
                             .buttonStyle(.borderedProminent)
-                        Button("Back to setup") { Task { await store.dismissPendingInvite() } }
+                        Button("Back to setup") {
+                            onboardingPath = [.join(notFound: false)]
+                            Task { await store.dismissPendingInvite() }
+                        }
                             .buttonStyle(.bordered)
                     } else {
                         Button("Retry") { Task { await store.reloadSession() } }
@@ -344,114 +356,269 @@ struct SessionView: View {
 private struct OnboardingView: View {
     @EnvironmentObject private var store: ChoresStore
     @EnvironmentObject private var themeManager: ThemeManager
+    @Environment(\.colorScheme) private var colorScheme
+    @ScaledMetric(relativeTo: .largeTitle) private var badgeSize: CGFloat = 84
+    @Binding var path: [OnboardingStep]
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            ScrollView {
+                VStack(spacing: 12) {
+                    Image(systemName: "house.fill")
+                        .font(.system(size: badgeSize * 0.48))
+                        .foregroundStyle(.white)
+                        .frame(width: badgeSize, height: badgeSize)
+                        .background(themeManager.theme.heroGradient, in: RoundedRectangle(cornerRadius: badgeSize * 0.26, style: .continuous))
+                        .padding(.top, 32)
+                        .padding(.bottom, 8)
+                        .accessibilityHidden(true)
+                    Text("Welcome to OzOChores")
+                        .font(.largeTitle.bold())
+                        .accessibilityAddTraits(.isHeader)
+                    Text("Kids do chores, parents approve them, and everyone sees what they’ve earned.")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+
+                    Text("How would you like to begin?")
+                        .font(.headline)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 32)
+                    NavigationLink(value: OnboardingStep.start) {
+                        SetupCard(
+                            title: "Start a new family",
+                            subtitle: "I’m the parent or adult in charge",
+                            systemImage: "house.fill",
+                            prominent: true
+                        )
+                    }
+                    NavigationLink(value: OnboardingStep.join(notFound: false)) {
+                        SetupCard(
+                            title: "Join my family",
+                            subtitle: "Someone already set it up",
+                            systemImage: "person.2.badge.plus"
+                        )
+                    }
+                    Text("Free, with no ads. Syncs through iCloud.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 12)
+                }
+                .buttonStyle(.plain)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 520)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 20)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .background(themeManager.theme.canvas(for: colorScheme))
+            .navigationTitle("Welcome")
+            .navigationDestination(for: OnboardingStep.self) { step in
+                switch step {
+                case .start:
+                    StartFamilyView()
+                case .join(let notFound):
+                    JoinFamilyView(notFound: notFound) {
+                        path = [.join(notFound: true)]
+                        Task { await store.reloadSession() }
+                    }
+                }
+            }
+            .toolbar(.hidden, for: .navigationBar)
+        }
+    }
+}
+
+private struct SetupCard: View {
+    @EnvironmentObject private var themeManager: ThemeManager
+    let title: String
+    let subtitle: String
+    let systemImage: String
+    var prominent = false
+    var showsChevron = true
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: systemImage)
+                .font(.title2)
+                .foregroundStyle(prominent ? AnyShapeStyle(.white) : AnyShapeStyle(.tint))
+                .frame(minWidth: 42)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.headline)
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(prominent ? AnyShapeStyle(.white.opacity(0.9)) : AnyShapeStyle(.secondary))
+            }
+            .multilineTextAlignment(.leading)
+            Spacer(minLength: 4)
+            if showsChevron {
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(prominent ? AnyShapeStyle(.white.opacity(0.9)) : AnyShapeStyle(.tertiary))
+                    .accessibilityHidden(true)
+            }
+        }
+        .foregroundStyle(prominent ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            prominent
+                ? AnyShapeStyle(themeManager.theme.heroGradient)
+                : AnyShapeStyle(Color(uiColor: .secondarySystemGroupedBackground)),
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct StartFamilyView: View {
+    @EnvironmentObject private var store: ChoresStore
+    @EnvironmentObject private var themeManager: ThemeManager
     @State private var operation = OperationStatus()
-    @State private var joining = true
-    @State private var showProximityJoin = false
     @State private var displayName = ""
     @State private var name = ""
     @State private var currency = Locale.current.currency?.identifier ?? "USD"
     @State private var timeZone = TimeZone.current.identifier
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    Picker("Household setup", selection: $joining) {
-                        Text("Join family").tag(true)
-                        Text("Create as admin").tag(false)
-                    }.pickerStyle(.segmented)
-                } footer: {
-                    Text(joining
-                        ? "Joining a family? Tap phones with the parent/admin or accept their iCloud invite."
-                        : "Setting up for your family? Create the household as the Family Admin.")
-                }
-
-                if joining {
-                    Section("Tap phones together") {
-                        Button {
-                            showProximityJoin = true
-                        } label: {
-                            Label("Tap phones together to join", systemImage: "iphone.radiowaves.left.and.right")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(operation.busy)
-                        Text("Ask your family admin to open OzOChores and tap Family → Tap phones to invite, then hold the tops of both iPhones together.")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                    Section("Or join via AirDrop, QR, or link") {
-                        Text("You can also bring your iPhone close to the admin’s AirDrop share sheet, scan their QR code with the Camera app, or tap an invite link sent in Messages.")
-                            .font(.footnote).foregroundStyle(.secondary)
-                        Button("Check iCloud again") {
-                            operation.run { await store.reloadSession() }
-                        }.disabled(operation.busy)
-                    }
-                } else {
-                    Section("Family details") {
-                        TextField("Your name", text: $displayName)
-                        TextField("Household name", text: $name)
-                        NavigationLink {
-                            ChoiceList(title: "Currency", values: Locale.commonISOCurrencyCodes, selection: $currency) {
-                                "\(Locale.current.localizedString(forCurrencyCode: $0) ?? $0) (\($0))"
-                            }
-                        } label: {
-                            LabeledContent("Currency", value: currency)
-                        }
-                        NavigationLink {
-                            ChoiceList(title: "Time zone", values: TimeZone.knownTimeZoneIdentifiers, selection: $timeZone) { id in
-                                let localized = TimeZone(identifier: id)?.localizedName(for: .generic, locale: .current)
-                                let readable = id.replacingOccurrences(of: "_", with: " ")
-                                if let localized, localized != readable {
-                                    return "\(readable) · \(localized)"
-                                }
-                                return readable
-                            }
-                        } label: {
-                            LabeledContent("Time zone", value: TimeZone(identifier: timeZone)?.localizedName(for: .generic, locale: .current) ?? timeZone)
-                        }
-                        Text("Reward weeks start on Sunday in this time zone; you can pick another day later in Settings. The currency and time zone cannot be changed later.")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                    let missingYourName = displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    let missingFamilyName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    let createMissingHint: String? = {
-                        if missingYourName && missingFamilyName { return "Enter your name and household name to create your household." }
-                        if missingYourName { return "Enter your name to create your household." }
-                        if missingFamilyName { return "Enter a household name to create your household." }
-                        return nil
-                    }()
-                    Section {
-                        Button("Create household") {
-                            operation.run {
-                                try await store.createHousehold(
-                                    displayName: displayName,
-                                    name: name,
-                                    currency: currency,
-                                    timeZone: timeZone
-                                )
-                            }
-                        }
-                        .frame(maxWidth: .infinity)
-                        .buttonStyle(.borderedProminent)
-                        .disabled(missingYourName || missingFamilyName || operation.busy)
-                    } footer: {
-                        if let createMissingHint {
-                            Label(createMissingHint, systemImage: "info.circle")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                OperationFeedback(status: operation)
+        let missingYourName = displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let missingFamilyName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let missingHint: String? = {
+            if missingYourName && missingFamilyName { return "Enter your name and a family name to continue." }
+            if missingYourName { return "Enter your name to continue." }
+            if missingFamilyName { return "Enter a family name to continue." }
+            return nil
+        }()
+        Form {
+            Section {
+                TextField("Your name", text: $displayName)
+                    .textContentType(.givenName)
+                TextField("Family name", text: $name)
+            } header: {
+                Text("About you")
+            } footer: {
+                Text("You’ll add chores and invite everyone next.")
             }
-            .themedListBackground(themeManager.theme)
-            .keyboardDoneToolbar()
-            .navigationTitle("Your household")
-            .navigationBarTitleDisplayMode(.inline)
-            .sheet(isPresented: $showProximityJoin) {
-                MemberProximityJoinSheet { url in
-                    Task { await store.acceptShare(url: url) }
+            Section {
+                NavigationLink {
+                    ChoiceList(title: "Currency", values: Locale.commonISOCurrencyCodes, selection: $currency) {
+                        "\(Locale.current.localizedString(forCurrencyCode: $0) ?? $0) (\($0))"
+                    }
+                } label: {
+                    LabeledContent("Currency", value: currency)
                 }
+                NavigationLink {
+                    ChoiceList(title: "Time zone", values: TimeZone.knownTimeZoneIdentifiers, selection: $timeZone) { id in
+                        let localized = TimeZone(identifier: id)?.localizedName(for: .generic, locale: .current)
+                        let readable = id.replacingOccurrences(of: "_", with: " ")
+                        if let localized, localized != readable {
+                            return "\(readable) · \(localized)"
+                        }
+                        return readable
+                    }
+                } label: {
+                    LabeledContent("Time zone", value: TimeZone(identifier: timeZone)?.localizedName(for: .generic, locale: .current) ?? timeZone)
+                }
+            } header: {
+                Text("Filled in from your device")
+            } footer: {
+                Text("Check these two. They can’t be changed later.")
+            }
+            Section {
+                Button {
+                    operation.run {
+                        try await store.createHousehold(
+                            displayName: displayName,
+                            name: name,
+                            currency: currency,
+                            timeZone: timeZone
+                        )
+                    }
+                } label: {
+                    Text("Create family")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+                .disabled(missingYourName || missingFamilyName || operation.busy)
+                OperationFeedback(status: operation)
+            } footer: {
+                if let missingHint {
+                    Label(missingHint, systemImage: "info.circle")
+                }
+            }
+        }
+        .themedListBackground(themeManager.theme)
+        .keyboardDoneToolbar()
+        .navigationTitle("Start your family")
+        .navigationBarBackButtonHidden(operation.busy)
+    }
+}
+
+private struct JoinFamilyView: View {
+    @EnvironmentObject private var store: ChoresStore
+    @EnvironmentObject private var themeManager: ThemeManager
+    @Environment(\.colorScheme) private var colorScheme
+    let notFound: Bool
+    let onCheckAgain: () -> Void
+    @State private var showProximityJoin = false
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                Text("On the parent’s iPhone, open OzOChores and tap **Invite Member** on Home. Then choose a way to join:")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.bottom, 8)
+                Button {
+                    showProximityJoin = true
+                } label: {
+                    SetupCard(
+                        title: "Tap phones together",
+                        subtitle: "Hold the tops of both iPhones close",
+                        systemImage: "iphone.radiowaves.left.and.right",
+                        prominent: true
+                    )
+                }
+                .buttonStyle(.plain)
+                SetupCard(
+                    title: "Scan their QR code",
+                    subtitle: "Point this iPhone’s Camera app at it",
+                    systemImage: "qrcode",
+                    showsChevron: false
+                )
+                SetupCard(
+                    title: "Open an invite link",
+                    subtitle: "From Messages or AirDrop",
+                    systemImage: "link",
+                    showsChevron: false
+                )
+                if notFound {
+                    Label("No family found yet. Accept the invite on this device, wait a moment, then check again.", systemImage: "info.circle")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 12)
+                }
+                Button("Already joined? Check again", action: onCheckAgain)
+                    .padding(.top, 16)
+            }
+            .frame(maxWidth: 520)
+            .padding(20)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .background(themeManager.theme.canvas(for: colorScheme))
+        .navigationTitle("Join your family")
+        .sheet(isPresented: $showProximityJoin) {
+            MemberProximityJoinSheet { url in
+                Task { await store.acceptShare(url: url) }
             }
         }
     }
