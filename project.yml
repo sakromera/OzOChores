@@ -19,14 +19,13 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.sakromera.ozochores
         MARKETING_VERSION: "1.0"
-        CURRENT_PROJECT_VERSION: "5"
+        CURRENT_PROJECT_VERSION: "6"
         INFOPLIST_FILE: App/Info.plist
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: OzOChores
-        INFOPLIST_KEY_NSCameraUsageDescription: Take photos for your chores and misbehavior reports, and scan InstaPay QR codes.
+        INFOPLIST_KEY_NSCameraUsageDescription: Take photos for your chores and misbehavior reports, and scan family invite and InstaPay QR codes.
         INFOPLIST_KEY_NSMicrophoneUsageDescription: Record a voice note when you report misbehavior to your family admin.
-        INFOPLIST_KEY_NSLocalNetworkUsageDescription: OzOChores uses the local network to connect nearby family iPhones when tapping phones together to join a household.
-        INFOPLIST_KEY_NSNearbyInteractionUsageDescription: OzOChores uses Nearby Interaction to detect when two family iPhones are held together to share a household invitation.
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: OzOChores uses the local network to connect nearby family iPhones when someone joins your household.
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight

@@ -2,16 +2,13 @@ import CloudKit
 import CoreImage.CIFilterBuiltins
 import Foundation
 import MultipeerConnectivity
-import NearbyInteraction
 import SwiftUI
 import UIKit
 
 enum ProximityProtocol {
     static let serviceType = "ozochores-inv"
-    static let tapThresholdMeters: Float = 0.18
 
     enum Packet: Codable, Equatable {
-        case uwbToken(Data)
         case invite(householdName: String, shareURLString: String)
     }
 
@@ -64,26 +61,20 @@ final class ProximityHostSession: NSObject, ObservableObject {
         let id: UUID
         let peerID: MCPeerID
         let label: String
-        var distanceMeters: Float?
         var invited: Bool
     }
 
     @Published private(set) var isActive = false
     @Published private(set) var nearbyPeers: [NearbyPeer] = []
     @Published private(set) var invitedCount = 0
-    @Published private(set) var statusMessage = "Hold the top of this iPhone near a family member’s iPhone."
+    @Published private(set) var statusMessage = "Keep the family member’s iPhone close by."
     @Published private(set) var errorMessage: String?
-
-    let supportsUWB = NISession.deviceCapabilities.supportsPreciseDistanceMeasurement
 
     private var householdName = ""
     private var shareURL: URL?
     private var localPeerID: MCPeerID?
     private var mcSession: MCSession?
     private var advertiser: MCNearbyServiceAdvertiser?
-    private var uwbSessions: [MCPeerID: NISession] = [:]
-    private var peerConfigs: [MCPeerID: NINearbyPeerConfiguration] = [:]
-    private var peerForUWB: [ObjectIdentifier: MCPeerID] = [:]
     private var sentPeers: Set<MCPeerID> = []
     private var nextPeerNumber = 1
 
@@ -112,23 +103,23 @@ final class ProximityHostSession: NSObject, ObservableObject {
         self.mcSession = session
         self.advertiser = advertiser
         self.isActive = true
-        self.statusMessage = supportsUWB
-            ? "Ready — hold the top of this iPhone against the family member’s iPhone."
-            : "Ready — keep the family member’s iPhone nearby and tap Send when it appears."
+        self.statusMessage = Self.waitingMessage
         advertiser.startAdvertisingPeer()
+    }
+
+    private static let waitingMessage = "Waiting for their iPhone. On it, tap Join my family, then Join nearby."
+
+    /// Looks again after an interruption, such as the Local Network prompt or AirDrop.
+    func resumeIfWaiting() {
+        guard mcSession?.connectedPeers.isEmpty == true else { return }
+        advertiser?.stopAdvertisingPeer()
+        advertiser?.startAdvertisingPeer()
     }
 
     func stop() {
         advertiser?.stopAdvertisingPeer()
         advertiser?.delegate = nil
         advertiser = nil
-
-        for session in uwbSessions.values {
-            session.invalidate()
-        }
-        uwbSessions.removeAll()
-        peerConfigs.removeAll()
-        peerForUWB.removeAll()
 
         mcSession?.disconnect()
         mcSession?.delegate = nil
@@ -155,51 +146,9 @@ final class ProximityHostSession: NSObject, ObservableObject {
                 nearbyPeers[idx].invited = true
             }
             UINotificationFeedbackGenerator().notificationOccurred(.success)
-            statusMessage = "Invite sent! Hold near another iPhone or tap Done."
-            tearDownUWB(for: peerID)
+            statusMessage = "Invite sent. They can finish joining on their iPhone."
         } catch {
             errorMessage = "Could not send invite: \(error.localizedDescription)"
-        }
-    }
-
-    private func startUWB(for peerID: MCPeerID) {
-        guard supportsUWB, uwbSessions[peerID] == nil else { return }
-        let niSession = NISession()
-        niSession.delegate = self
-        uwbSessions[peerID] = niSession
-        peerForUWB[ObjectIdentifier(niSession)] = peerID
-
-        guard let token = niSession.discoveryToken,
-              let tokenData = try? NSKeyedArchiver.archivedData(withRootObject: token, requiringSecureCoding: true),
-              let packetData = try? ProximityProtocol.encode(.uwbToken(tokenData)),
-              let mcSession else {
-            return
-        }
-        try? mcSession.send(packetData, toPeers: [peerID], with: .reliable)
-    }
-
-    private func tearDownUWB(for peerID: MCPeerID) {
-        peerConfigs.removeValue(forKey: peerID)
-        if let existing = uwbSessions.removeValue(forKey: peerID) {
-            peerForUWB.removeValue(forKey: ObjectIdentifier(existing))
-            existing.invalidate()
-        }
-    }
-
-    private func handlePacket(_ packet: ProximityProtocol.Packet, from peerID: MCPeerID) {
-        switch packet {
-        case .uwbToken(let tokenData):
-            guard let peerToken = try? NSKeyedUnarchiver.unarchivedObject(ofClass: NIDiscoveryToken.self, from: tokenData) else {
-                return
-            }
-            if uwbSessions[peerID] == nil {
-                startUWB(for: peerID)
-            }
-            let config = NINearbyPeerConfiguration(peerToken: peerToken)
-            peerConfigs[peerID] = config
-            uwbSessions[peerID]?.run(config)
-        case .invite:
-            break
         }
     }
 }
@@ -212,7 +161,8 @@ extension ProximityHostSession: MCNearbyServiceAdvertiserDelegate {
         invitationHandler: @escaping (Bool, MCSession?) -> Void
     ) {
         Task { @MainActor [weak self] in
-            guard let self, let mcSession = self.mcSession, mcSession.connectedPeers.count < 6 else {
+            guard let self, self.advertiser === advertiser,
+                  let mcSession = self.mcSession, mcSession.connectedPeers.count < 6 else {
                 invitationHandler(false, nil)
                 return
             }
@@ -222,7 +172,8 @@ extension ProximityHostSession: MCNearbyServiceAdvertiserDelegate {
 
     nonisolated func advertiser(_ advertiser: MCNearbyServiceAdvertiser, didNotStartAdvertisingPeer error: Error) {
         Task { @MainActor [weak self] in
-            self?.errorMessage = "Could not start nearby discovery. Allow Local Network access in Settings, or use AirDrop / QR code below."
+            guard let self, self.advertiser === advertiser else { return }
+            self.errorMessage = "Could not start nearby discovery. Allow Local Network access in Settings, or use AirDrop / QR code below."
         }
     }
 }
@@ -233,29 +184,20 @@ extension ProximityHostSession: MCSessionDelegate {
             guard let self, self.mcSession === session else { return }
             switch state {
             case .connected:
-                let alreadySent = self.sentPeers.contains(peerID)
                 if !self.nearbyPeers.contains(where: { $0.peerID == peerID }) {
                     let number = self.nextPeerNumber
                     self.nextPeerNumber += 1
                     let baseName = peerID.displayName
                     let label = baseName == "iPhone" ? "Family iPhone #\(number)" : baseName
-                    self.nearbyPeers.append(
-                        NearbyPeer(id: UUID(), peerID: peerID, label: label, distanceMeters: nil, invited: alreadySent)
-                    )
+                    // A phone that got the invite doesn't come back, so one that does needs it sent again.
+                    self.nearbyPeers.append(NearbyPeer(id: UUID(), peerID: peerID, label: label, invited: false))
                 }
-                self.statusMessage = self.supportsUWB
-                    ? "Nearby iPhone connected — hold phones together to tap and send, or tap Send now."
-                    : "Nearby iPhone connected — tap Send now to share the invite."
-                if !alreadySent {
-                    self.startUWB(for: peerID)
-                }
+                self.statusMessage = "Found an iPhone. Tap Let in to add them to your family."
             case .notConnected:
                 self.nearbyPeers.removeAll { $0.peerID == peerID }
-                self.tearDownUWB(for: peerID)
-                if self.nearbyPeers.isEmpty && self.isActive {
-                    self.statusMessage = self.supportsUWB
-                        ? "Ready — hold the top of this iPhone against the family member’s iPhone."
-                        : "Ready — keep the family member’s iPhone nearby and tap Send when it appears."
+                // They disconnect once they have the invite, so keep saying it was sent.
+                if self.nearbyPeers.isEmpty && self.isActive && !self.sentPeers.contains(peerID) {
+                    self.statusMessage = Self.waitingMessage
                 }
             case .connecting:
                 break
@@ -265,61 +207,10 @@ extension ProximityHostSession: MCSessionDelegate {
         }
     }
 
-    nonisolated func session(_ session: MCSession, didReceive data: Data, fromPeer peerID: MCPeerID) {
-        guard let packet = try? ProximityProtocol.decode(data) else { return }
-        Task { @MainActor [weak self] in
-            guard let self, self.mcSession === session else { return }
-            self.handlePacket(packet, from: peerID)
-        }
-    }
-
+    nonisolated func session(_ session: MCSession, didReceive data: Data, fromPeer peerID: MCPeerID) {}
     nonisolated func session(_ session: MCSession, didReceive stream: InputStream, withName streamName: String, fromPeer peerID: MCPeerID) {}
     nonisolated func session(_ session: MCSession, didStartReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, with progress: Progress) {}
     nonisolated func session(_ session: MCSession, didFinishReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, at localURL: URL?, withError error: Error?) {}
-}
-
-extension ProximityHostSession: NISessionDelegate {
-    nonisolated func session(_ session: NISession, didUpdate nearbyObjects: [NINearbyObject]) {
-        guard let distance = nearbyObjects.first?.distance else { return }
-        let sessionKey = ObjectIdentifier(session)
-        Task { @MainActor [weak self] in
-            guard let self, let peerID = self.peerForUWB[sessionKey] else { return }
-            if let idx = self.nearbyPeers.firstIndex(where: { $0.peerID == peerID }) {
-                self.nearbyPeers[idx].distanceMeters = distance
-                if !self.nearbyPeers[idx].invited && distance <= ProximityProtocol.tapThresholdMeters {
-                    self.sendInvite(to: peerID)
-                }
-            }
-        }
-    }
-
-    nonisolated func session(_ session: NISession, didRemove nearbyObjects: [NINearbyObject], reason: NINearbyObject.RemovalReason) {
-        let sessionKey = ObjectIdentifier(session)
-        Task { @MainActor [weak self] in
-            guard let self, let peerID = self.peerForUWB[sessionKey] else { return }
-            if let idx = self.nearbyPeers.firstIndex(where: { $0.peerID == peerID }) {
-                self.nearbyPeers[idx].distanceMeters = nil
-            }
-            if reason == .timeout,
-               !self.sentPeers.contains(peerID),
-               self.mcSession?.connectedPeers.contains(peerID) == true,
-               let config = self.peerConfigs[peerID] {
-                session.run(config)
-            }
-        }
-    }
-
-    nonisolated func session(_ session: NISession, didInvalidateWith error: Error) {
-        let sessionKey = ObjectIdentifier(session)
-        Task { @MainActor [weak self] in
-            guard let self, let peerID = self.peerForUWB.removeValue(forKey: sessionKey) else { return }
-            self.uwbSessions.removeValue(forKey: peerID)
-            self.peerConfigs.removeValue(forKey: peerID)
-            if let idx = self.nearbyPeers.firstIndex(where: { $0.peerID == peerID }) {
-                self.nearbyPeers[idx].distanceMeters = nil
-            }
-        }
-    }
 }
 
 @MainActor
@@ -339,25 +230,20 @@ final class ProximityJoinSession: NSObject, ObservableObject {
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var discoveredAdmins: [DiscoveredAdmin] = []
-    @Published private(set) var distanceMeters: Float?
     @Published private(set) var errorMessage: String?
-
-    let supportsUWB = NISession.deviceCapabilities.supportsPreciseDistanceMeasurement
 
     private var localPeerID: MCPeerID?
     private var mcSession: MCSession?
     private var browser: MCNearbyServiceBrowser?
-    private var niSession: NISession?
-    private var peerConfig: NINearbyPeerConfiguration?
     private var adminPeer: MCPeerID?
     private var discoveredHouseholds: [MCPeerID: String] = [:]
     private var invitedAdminPeers: Set<MCPeerID> = []
     private var retryTask: Task<Void, Never>?
+    private var isConnecting = false
 
     func start() {
         stop()
         errorMessage = nil
-        distanceMeters = nil
         discoveredAdmins = []
         discoveredHouseholds = [:]
         invitedAdminPeers = []
@@ -381,10 +267,6 @@ final class ProximityJoinSession: NSObject, ObservableObject {
         retryTask?.cancel()
         if adminPeer != nil && adminPeer != admin.peerID {
             mcSession.disconnect()
-            niSession?.invalidate()
-            niSession = nil
-            peerConfig = nil
-            distanceMeters = nil
             adminPeer = nil
         }
         invitedAdminPeers = [admin.peerID]
@@ -415,49 +297,40 @@ final class ProximityJoinSession: NSObject, ObservableObject {
         browser?.delegate = nil
         browser = nil
 
-        niSession?.invalidate()
-        niSession = nil
-        peerConfig = nil
-
         mcSession?.disconnect()
         mcSession?.delegate = nil
         mcSession = nil
         localPeerID = nil
         adminPeer = nil
-        distanceMeters = nil
+        isConnecting = false
         if case .received = phase {
             return
         }
         phase = .idle
     }
 
-    private func startUWB(with peerID: MCPeerID) {
-        guard supportsUWB, niSession == nil else { return }
-        let session = NISession()
-        session.delegate = self
-        niSession = session
-        guard let token = session.discoveryToken,
-              let tokenData = try? NSKeyedArchiver.archivedData(withRootObject: token, requiringSecureCoding: true),
-              let packetData = try? ProximityProtocol.encode(.uwbToken(tokenData)),
-              let mcSession else {
-            return
-        }
-        try? mcSession.send(packetData, toPeers: [peerID], with: .reliable)
+    /// Looks again after an interruption, such as the Local Network prompt or AirDrop.
+    func resumeIfSearching() {
+        guard phase == .searching, !isConnecting, mcSession?.connectedPeers.isEmpty == true else { return }
+        discoveredAdmins = []
+        discoveredHouseholds = [:]
+        invitedAdminPeers = []
+        browser?.stopBrowsingForPeers()
+        browser?.startBrowsingForPeers()
+    }
+
+    private func didConnect(to peerID: MCPeerID) {
+        guard adminPeer == nil else { return }
+        adminPeer = peerID
+        browser?.stopBrowsingForPeers()
+        phase = .connected(householdName: discoveredHouseholds[peerID] ?? "your family")
     }
 
     private func handlePacket(_ packet: ProximityProtocol.Packet, from peerID: MCPeerID) {
+        // The first packet can arrive before the connection callback has run.
+        didConnect(to: peerID)
         guard peerID == adminPeer else { return }
         switch packet {
-        case .uwbToken(let tokenData):
-            guard let peerToken = try? NSKeyedUnarchiver.unarchivedObject(ofClass: NIDiscoveryToken.self, from: tokenData) else {
-                return
-            }
-            if niSession == nil {
-                startUWB(with: peerID)
-            }
-            let config = NINearbyPeerConfiguration(peerToken: peerToken)
-            peerConfig = config
-            niSession?.run(config)
         case .invite(let householdName, let shareURLString):
             guard let rawURL = URL(string: shareURLString),
                   let validURL = try? DomainValidation.validateShareURL(rawURL) else {
@@ -480,7 +353,7 @@ extension ProximityJoinSession: MCNearbyServiceBrowserDelegate {
         guard info?["role"] == "admin" else { return }
         let name = info?["household"] ?? "family household"
         Task { @MainActor [weak self] in
-            guard let self, let mcSession = self.mcSession, self.adminPeer == nil else { return }
+            guard let self, self.browser === browser, let mcSession = self.mcSession, self.adminPeer == nil else { return }
             self.discoveredHouseholds[peerID] = name
             if !self.discoveredAdmins.contains(where: { $0.peerID == peerID }) {
                 self.discoveredAdmins.append(DiscoveredAdmin(id: UUID(), peerID: peerID, householdName: name))
@@ -495,15 +368,17 @@ extension ProximityJoinSession: MCNearbyServiceBrowserDelegate {
 
     nonisolated func browser(_ browser: MCNearbyServiceBrowser, lostPeer peerID: MCPeerID) {
         Task { @MainActor [weak self] in
-            self?.invitedAdminPeers.remove(peerID)
-            self?.discoveredHouseholds.removeValue(forKey: peerID)
-            self?.discoveredAdmins.removeAll { $0.peerID == peerID }
+            guard let self, self.browser === browser else { return }
+            self.invitedAdminPeers.remove(peerID)
+            self.discoveredHouseholds.removeValue(forKey: peerID)
+            self.discoveredAdmins.removeAll { $0.peerID == peerID }
         }
     }
 
     nonisolated func browser(_ browser: MCNearbyServiceBrowser, didNotStartBrowsingForPeers error: Error) {
         Task { @MainActor [weak self] in
-            self?.errorMessage = "Could not search for nearby iPhones. Allow Local Network access in Settings, or tap the admin’s AirDrop / QR invite instead."
+            guard let self, self.browser === browser else { return }
+            self.errorMessage = "Could not search for nearby iPhones. Allow Local Network access in Settings, or tap the admin’s AirDrop / QR invite instead."
         }
     }
 }
@@ -512,26 +387,20 @@ extension ProximityJoinSession: MCSessionDelegate {
     nonisolated func session(_ session: MCSession, peer peerID: MCPeerID, didChange state: MCSessionState) {
         Task { @MainActor [weak self] in
             guard let self, self.mcSession === session else { return }
+            self.isConnecting = state == .connecting
             switch state {
             case .connected:
-                if self.adminPeer != nil {
-                    return
-                }
-                self.adminPeer = peerID
-                self.browser?.stopBrowsingForPeers()
-                let householdName = self.discoveredHouseholds[peerID] ?? "family household"
-                self.phase = .connected(householdName: householdName)
-                self.startUWB(with: peerID)
+                self.didConnect(to: peerID)
             case .notConnected:
                 self.invitedAdminPeers.remove(peerID)
                 if self.adminPeer == peerID {
                     self.adminPeer = nil
-                    self.distanceMeters = nil
-                    self.peerConfig = nil
-                    self.niSession?.invalidate()
-                    self.niSession = nil
                     if case .received = self.phase { return }
                     self.phase = .searching
+                    // The parent may have reopened their screen, which shows up as a new peer.
+                    self.discoveredAdmins = []
+                    self.discoveredHouseholds = [:]
+                    self.invitedAdminPeers = []
                     self.browser?.startBrowsingForPeers()
                 }
                 if case .received = self.phase { return }
@@ -557,38 +426,6 @@ extension ProximityJoinSession: MCSessionDelegate {
     nonisolated func session(_ session: MCSession, didReceive stream: InputStream, withName streamName: String, fromPeer peerID: MCPeerID) {}
     nonisolated func session(_ session: MCSession, didStartReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, with progress: Progress) {}
     nonisolated func session(_ session: MCSession, didFinishReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, at localURL: URL?, withError error: Error?) {}
-}
-
-extension ProximityJoinSession: NISessionDelegate {
-    nonisolated func session(_ session: NISession, didUpdate nearbyObjects: [NINearbyObject]) {
-        guard let distance = nearbyObjects.first?.distance else { return }
-        Task { @MainActor [weak self] in
-            guard let self, self.niSession === session else { return }
-            self.distanceMeters = distance
-        }
-    }
-
-    nonisolated func session(_ session: NISession, didRemove nearbyObjects: [NINearbyObject], reason: NINearbyObject.RemovalReason) {
-        Task { @MainActor [weak self] in
-            guard let self, self.niSession === session else { return }
-            self.distanceMeters = nil
-            if reason == .timeout,
-               let adminPeer = self.adminPeer,
-               self.mcSession?.connectedPeers.contains(adminPeer) == true,
-               let config = self.peerConfig {
-                session.run(config)
-            }
-        }
-    }
-
-    nonisolated func session(_ session: NISession, didInvalidateWith error: Error) {
-        Task { @MainActor [weak self] in
-            guard let self, self.niSession === session else { return }
-            self.niSession = nil
-            self.peerConfig = nil
-            self.distanceMeters = nil
-        }
-    }
 }
 
 /// Opens the invite sheet, then iCloud sharing if the admin asks for it from there.
@@ -682,12 +519,12 @@ struct AdminInviteSheet: View {
     @EnvironmentObject private var themeManager: ThemeManager
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     let household: Household
     let shareURL: URL
     let onManageSharing: () -> Void
 
     @StateObject private var host = ProximityHostSession()
-    @State private var pulse = false
 
     var body: some View {
         NavigationStack {
@@ -696,18 +533,16 @@ struct AdminInviteSheet: View {
                     VStack(spacing: 12) {
                         ZStack {
                             Circle()
-                                .fill(Color.accentColor.opacity(0.12))
+                                .fill(.tint.opacity(0.12))
                                 .frame(width: 84, height: 84)
-                                .scaleEffect(!reduceMotion && pulse ? 1.18 : 0.96)
-                                .animation(
-                                    reduceMotion ? nil : .easeInOut(duration: 1.4).repeatForever(autoreverses: true),
-                                    value: pulse
-                                )
+                                .phaseAnimator(reduceMotion ? [false] : [false, true]) { circle, large in
+                                    circle.scaleEffect(large ? 1.18 : 0.96)
+                                } animation: { _ in .easeInOut(duration: 1.4) }
                             Image(systemName: "iphone.radiowaves.left.and.right")
                                 .font(.system(size: 36))
                                 .foregroundStyle(.tint)
                         }
-                        Text("Tap phones together")
+                        Text("Invite someone nearby")
                             .font(.headline)
                         Text(host.statusMessage)
                             .font(.footnote)
@@ -729,10 +564,6 @@ struct AdminInviteSheet: View {
                                     Text("Invite sent")
                                         .font(.caption)
                                         .foregroundStyle(.green)
-                                } else if let meters = peer.distanceMeters {
-                                    Text("\(Int((meters * 100).rounded())) cm away · Hold closer to tap")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
                                 } else {
                                     Text("Nearby iPhone detected")
                                         .font(.caption)
@@ -743,7 +574,7 @@ struct AdminInviteSheet: View {
                             if peer.invited {
                                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                             } else {
-                                Button("Send now") {
+                                Button("Let in") {
                                     host.sendInvite(to: peer.peerID)
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -761,9 +592,9 @@ struct AdminInviteSheet: View {
                         .foregroundStyle(.green)
                     }
                 } header: {
-                    Text("In-App Proximity Tap")
+                    Text("Nearby")
                 } footer: {
-                    Text("Open OzOChores on the member’s iPhone, tap Join my family → Tap phones together, then hold the tops of both iPhones together.")
+                    Text("Keep both iPhones close, but don’t touch them together, or iPhone opens AirDrop instead. If that happens, close it and move them a little apart.")
                 }
 
                 Section {
@@ -772,12 +603,12 @@ struct AdminInviteSheet: View {
                         subject: Text("Join \(household.name) on OzOChores"),
                         message: Text("Tap this link to join \(household.name) in OzOChores.")
                     ) {
-                        Label("AirDrop tap or send link", systemImage: "square.and.arrow.up")
+                        Label("Send invite link", systemImage: "square.and.arrow.up")
                     }
                 } header: {
-                    Text("AirDrop “Bring Devices Together” & Messages")
+                    Text("Invite link")
                 } footer: {
-                    Text("Open the share sheet and bring the tops of both iPhones together to AirDrop the invite even if OzOChores isn’t open yet, or send it via Messages.")
+                    Text("Send it with Messages or AirDrop. They tap the link to join.")
                 }
 
                 if let qrImage = QRCodeGenerator.image(for: shareURL.absoluteString) {
@@ -791,7 +622,7 @@ struct AdminInviteSheet: View {
                                 .padding(10)
                                 .background(.white, in: RoundedRectangle(cornerRadius: 16))
                                 .accessibilityLabel("Household invitation QR code")
-                            Text("Point the other iPhone’s Camera app at this code to join \(household.name).")
+                            Text("On the other iPhone, tap Join my family → Scan their QR code, or use the Camera app.")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
@@ -823,8 +654,10 @@ struct AdminInviteSheet: View {
                     Button("Done") { dismiss() }
                 }
             }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { host.resumeIfWaiting() }
+            }
             .onAppear {
-                pulse = true
                 host.start(householdName: household.name, shareURL: shareURL)
             }
             .onDisappear {
@@ -840,10 +673,11 @@ struct AdminInviteSheet: View {
 struct MemberProximityJoinSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     let onInviteReceived: (URL) -> Void
 
     @StateObject private var joiner = ProximityJoinSession()
-    @State private var pulse = false
+    @State private var searchIsSlow = false
 
     var body: some View {
         NavigationStack {
@@ -851,13 +685,11 @@ struct MemberProximityJoinSheet: View {
                 VStack(spacing: 24) {
                     ZStack {
                         Circle()
-                            .fill(Color.accentColor.opacity(0.14))
+                            .fill(.tint.opacity(0.14))
                             .frame(width: 120, height: 120)
-                            .scaleEffect(!reduceMotion && pulse ? 1.15 : 0.95)
-                            .animation(
-                                reduceMotion ? nil : .easeInOut(duration: 1.3).repeatForever(autoreverses: true),
-                                value: pulse
-                            )
+                            .phaseAnimator(reduceMotion ? [false] : [false, true]) { circle, large in
+                                circle.scaleEffect(large ? 1.15 : 0.95)
+                            } animation: { _ in .easeInOut(duration: 1.3) }
                         Image(systemName: iconName)
                             .font(.system(size: 48))
                             .foregroundStyle(iconColor)
@@ -898,12 +730,6 @@ struct MemberProximityJoinSheet: View {
                                 .buttonStyle(.borderedProminent)
                             }
                         }
-                    } else if let meters = joiner.distanceMeters {
-                        Label("\(Int((meters * 100).rounded())) cm away", systemImage: "wave.3.right")
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(Color.accentColor.opacity(0.12), in: Capsule())
                     }
 
                     if let error = joiner.errorMessage {
@@ -913,7 +739,13 @@ struct MemberProximityJoinSheet: View {
                             .multilineTextAlignment(.center)
                     }
 
-                    Text("Ask the parent who set up the family to open OzOChores and tap Invite Member on Home.")
+                    if searchIsSlow, joiner.phase == .searching {
+                        Text("Still looking. Check that both iPhones have Wi-Fi and Bluetooth on, and that OzOChores is allowed in Settings → Privacy & Security → Local Network. You can also go back and scan the QR code.")
+                            .font(.footnote)
+                            .multilineTextAlignment(.center)
+                    }
+
+                    Text("The parent needs OzOChores open on the Invite Member screen. Keep the iPhones close, but don’t touch them together.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -922,7 +754,7 @@ struct MemberProximityJoinSheet: View {
                 .frame(maxWidth: .infinity)
                 .padding(24)
             }
-            .navigationTitle("Tap phones to join")
+            .navigationTitle("Join nearby")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -934,8 +766,14 @@ struct MemberProximityJoinSheet: View {
                     UIAccessibility.post(notification: .announcement, argument: "Invitation received for \(name). Tap Join \(name) to continue.")
                 }
             }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { joiner.resumeIfSearching() }
+            }
+            .task {
+                try? await Task.sleep(for: .seconds(10))
+                searchIsSlow = !Task.isCancelled
+            }
             .onAppear {
-                pulse = true
                 joiner.start()
             }
             .onDisappear {
@@ -952,17 +790,17 @@ struct MemberProximityJoinSheet: View {
         }
     }
 
-    private var iconColor: Color {
+    private var iconColor: AnyShapeStyle {
         switch joiner.phase {
-        case .received: .green
-        default: .accentColor
+        case .received: AnyShapeStyle(.green)
+        default: AnyShapeStyle(.tint)
         }
     }
 
     private var headline: String {
         switch joiner.phase {
-        case .idle, .searching: "Searching for admin’s iPhone…"
-        case .connected(let name): "Hold near \(name)’s admin iPhone"
+        case .idle, .searching: "Looking for your family…"
+        case .connected(let name): "Found \(name)"
         case .received(let name, _): "Join \(name)?"
         }
     }
@@ -970,13 +808,11 @@ struct MemberProximityJoinSheet: View {
     private var subtitle: String {
         switch joiner.phase {
         case .idle, .searching:
-            "Keep this iPhone near the family admin’s iPhone while their Invite screen is open."
+            "Keep this iPhone close to the parent’s iPhone."
         case .connected:
-            joiner.supportsUWB
-                ? "Hold the tops of both iPhones together to receive the invitation automatically, or ask the admin to tap Send now."
-                : "Connected! Ask the admin to tap Send now on their iPhone."
+            "Ask the parent to tap Let in."
         case .received(let name, _):
-            "Tap detected! Confirm below to join \(name)."
+            "Confirm below to join \(name)."
         }
     }
 }

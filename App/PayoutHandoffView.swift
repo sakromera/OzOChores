@@ -1221,8 +1221,9 @@ private func topViewController() -> UIViewController? {
 
 /// Apple's live code scanner, which reads a QR code from the camera without taking a photo.
 @MainActor
-private final class QRScanner: NSObject, DataScannerViewControllerDelegate {
+final class QRScanner: NSObject, DataScannerViewControllerDelegate {
     private var onScan: ((String?) -> Void)?
+    private weak var screen: UIViewController?
 
     /// Calls back with the code's text, or nil if the camera can't scan. Canceling doesn't call back.
     func scan(title: String, onScan: @escaping (String?) -> Void) {
@@ -1239,10 +1240,19 @@ private final class QRScanner: NSObject, DataScannerViewControllerDelegate {
             }
         )
         let screen = UINavigationController(rootViewController: scanner)
-        screen.modalPresentationStyle = .fullScreen
+        // Unlike .fullScreen, this doesn't make the SwiftUI view behind it disappear.
+        screen.modalPresentationStyle = .overFullScreen
+        self.screen = screen
         top.present(screen, animated: true) {
             do { try scanner.startScanning() } catch { self.finish(scanner, with: nil) }
         }
+    }
+
+    /// Closes the scanner when the screen that opened it goes away.
+    func cancel() {
+        guard onScan != nil else { return }
+        onScan = nil
+        screen?.dismiss(animated: true)
     }
 
     func dataScanner(_ dataScanner: DataScannerViewController, didAdd addedItems: [RecognizedItem], allItems: [RecognizedItem]) {

@@ -528,7 +528,7 @@ private struct HouseholdSettings: View {
                                 .font(.footnote)
                                 .foregroundStyle(.orange)
                         }
-                        Button("Tap phones to invite", systemImage: "iphone.radiowaves.left.and.right") {
+                        Button("Invite Member", systemImage: "person.badge.plus") {
                             let inviteToken = activeInviteToken
                             inviteOperation.run {
                                 let (url, _, _) = try await store.fetchOrCreateLinkShare()
@@ -551,8 +551,8 @@ private struct HouseholdSettings: View {
                 } footer: {
                     if store.isOwner {
                         Text(FeatureFlags.payoutMethodsEnabled
-                            ? "Tap a member to edit their payout method. Swipe a member left to promote them to Co-Admin or remove them. Hold two iPhones together (in-app proximity tap or AirDrop), scan the QR code, or use Manage iCloud sharing for private per-person invites."
-                            : "Swipe a member left to promote them to Co-Admin or remove them. Hold two iPhones together (in-app proximity tap or AirDrop), scan the QR code, or use Manage iCloud sharing for private per-person invites.")
+                            ? "Tap a member to edit their payout method. Swipe a member left to promote them to Co-Admin or remove them. Invite someone nearby, with a QR code or link, or use Manage iCloud sharing for private per-person invites."
+                            : "Swipe a member left to promote them to Co-Admin or remove them. Invite someone nearby, with a QR code or link, or use Manage iCloud sharing for private per-person invites.")
                     } else if FeatureFlags.payoutMethodsEnabled {
                         Text("Tap a member to view or edit their payout method.")
                     }

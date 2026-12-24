@@ -1,3 +1,4 @@
+import AVFoundation
 import BackgroundTasks
 import CloudKit
 import Observation
@@ -436,7 +437,6 @@ private struct SetupCard: View {
     let subtitle: String
     let systemImage: String
     var prominent = false
-    var showsChevron = true
 
     var body: some View {
         HStack(spacing: 14) {
@@ -453,12 +453,10 @@ private struct SetupCard: View {
             }
             .multilineTextAlignment(.leading)
             Spacer(minLength: 4)
-            if showsChevron {
-                Image(systemName: "chevron.right")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(prominent ? AnyShapeStyle(.white.opacity(0.9)) : AnyShapeStyle(.tertiary))
-                    .accessibilityHidden(true)
-            }
+            Image(systemName: "chevron.right")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(prominent ? AnyShapeStyle(.white.opacity(0.9)) : AnyShapeStyle(.tertiary))
+                .accessibilityHidden(true)
         }
         .foregroundStyle(prominent ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
         .padding(16)
@@ -568,6 +566,9 @@ private struct JoinFamilyView: View {
     let notFound: Bool
     let onCheckAgain: () -> Void
     @State private var showProximityJoin = false
+    @State private var qrScanner = QRScanner()
+    @State private var scanTask: Task<Void, Never>?
+    @State private var problem: String?
 
     var body: some View {
         ScrollView {
@@ -576,31 +577,36 @@ private struct JoinFamilyView: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.bottom, 8)
-                Button {
-                    showProximityJoin = true
-                } label: {
-                    SetupCard(
-                        title: "Tap phones together",
-                        subtitle: "Hold the tops of both iPhones close",
-                        systemImage: "iphone.radiowaves.left.and.right",
-                        prominent: true
-                    )
+                Group {
+                    Button {
+                        problem = nil
+                        showProximityJoin = true
+                    } label: {
+                        SetupCard(
+                            title: "Join nearby",
+                            subtitle: "Keep both iPhones close",
+                            systemImage: "iphone.radiowaves.left.and.right",
+                            prominent: true
+                        )
+                    }
+                    Button(action: scanCode) {
+                        SetupCard(
+                            title: "Scan their QR code",
+                            subtitle: "It’s on the parent’s invite screen",
+                            systemImage: "qrcode.viewfinder"
+                        )
+                    }
+                    Button(action: pasteLink) {
+                        SetupCard(
+                            title: "Paste an invite link",
+                            subtitle: "Or just tap the link they sent you",
+                            systemImage: "link"
+                        )
+                    }
                 }
                 .buttonStyle(.plain)
-                SetupCard(
-                    title: "Scan their QR code",
-                    subtitle: "Point this iPhone’s Camera app at it",
-                    systemImage: "qrcode",
-                    showsChevron: false
-                )
-                SetupCard(
-                    title: "Open an invite link",
-                    subtitle: "From Messages or AirDrop",
-                    systemImage: "link",
-                    showsChevron: false
-                )
-                if notFound {
-                    Label("No family found yet. Accept the invite on this device, wait a moment, then check again.", systemImage: "info.circle")
+                if let note = problem ?? (notFound ? "No family found yet. Accept the invite on this device, wait a moment, then check again." : nil) {
+                    Label(note, systemImage: "info.circle")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -616,11 +622,50 @@ private struct JoinFamilyView: View {
         .scrollBounceBehavior(.basedOnSize)
         .background(themeManager.theme.canvas(for: colorScheme))
         .navigationTitle("Join your family")
+        .onDisappear {
+            scanTask?.cancel()
+            qrScanner.cancel()
+        }
         .sheet(isPresented: $showProximityJoin) {
             MemberProximityJoinSheet { url in
                 Task { await store.acceptShare(url: url) }
             }
         }
+    }
+
+    private func scanCode() {
+        problem = nil
+        scanTask = Task {
+            let allowed = await AVCaptureDevice.requestAccess(for: .video)
+            guard !Task.isCancelled else { return }
+            guard allowed else {
+                problem = "Allow camera access for OzOChores in Settings to scan the code."
+                return
+            }
+            qrScanner.scan(title: "Scan invite QR code") { text in
+                guard let text else {
+                    problem = "This device can’t scan here. Point the Camera app at the code instead."
+                    return
+                }
+                join(from: text, otherwise: "That isn’t an OzOChores invite. Scan the code on the parent’s invite screen.")
+            }
+        }
+    }
+
+    private func pasteLink() {
+        join(
+            from: UIPasteboard.general.string ?? UIPasteboard.general.url?.absoluteString ?? "",
+            otherwise: "Copy the invite link first, then tap here again. You can also just tap the link they sent you."
+        )
+    }
+
+    private func join(from text: String, otherwise message: String) {
+        guard let url = DomainValidation.shareURL(in: text) else {
+            problem = message
+            return
+        }
+        problem = nil
+        Task { await store.acceptShare(url: url) }
     }
 }
 

@@ -273,6 +273,10 @@ final class HouseholdTests: XCTestCase {
         let badPath = try XCTUnwrap(URL(string: "https://www.icloud.com/notes/123"))
         XCTAssertThrowsError(try DomainValidation.validateShareURL(badPath))
 
+        XCTAssertEqual(DomainValidation.shareURL(in: "Tap this link to join Omera in OzOChores.\n\(valid.absoluteString) "), valid)
+        XCTAssertNil(DomainValidation.shareURL(in: "https://evil.example.com/share/123"))
+        XCTAssertNil(DomainValidation.shareURL(in: ""))
+
         let packet = ProximityProtocol.Packet.invite(householdName: "Omera", shareURLString: valid.absoluteString)
         let encoded = try ProximityProtocol.encode(packet)
         XCTAssertEqual(try ProximityProtocol.decode(encoded), packet)

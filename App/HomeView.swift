@@ -179,7 +179,7 @@ struct HomeView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Invite your family")
                                     .font(.headline)
-                                Text("Tap two iPhones together or scan a QR code so members can submit chores.")
+                                Text("Invite someone nearby, or send a QR code or link, so members can submit chores.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -187,7 +187,7 @@ struct HomeView: View {
                         Button {
                             invite.start(store)
                         } label: {
-                            Label("Tap phones to invite", systemImage: "iphone.radiowaves.left.and.right")
+                            Label("Invite Member", systemImage: "person.badge.plus")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
@@ -244,7 +244,7 @@ struct HomeView: View {
                     if store.supportsSharing && store.isOwner {
                         QuickActionTile(
                             title: "Invite Member",
-                            subtitle: "Tap phones or QR",
+                            subtitle: "Nearby, QR or link",
                             systemImage: "iphone.radiowaves.left.and.right",
                             tint: themeManager.theme.secondaryAccent,
                             disabled: invite.operation.busy

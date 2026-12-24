@@ -14,9 +14,9 @@ All household data—including household name, member display names, optional pa
 If you save a card number so an admin can pay it through InstaPay, only the number is stored, never the expiry date or security code. It is encrypted on your device before it is sent to iCloud, can be read only by your household, and only its last four digits are kept in the offline copy on your devices.
 
 ## 3. Permissions Used
-- **Camera:** Used to capture Before and After photos of completed chores and optional photos for misbehavior reports, and to read a QR code when you tap **Scan InstaPay QR**. Scanning happens on your device and doesn’t take or save a photo. Capture timestamps are read locally on-device to validate completion timing, and other photo metadata is stripped before upload to iCloud.
+- **Camera:** Used to capture Before and After photos of completed chores and optional photos for misbehavior reports, and to read a QR code when you scan a family invite or tap **Scan InstaPay QR**. Scanning happens on your device and doesn’t take or save a photo. Capture timestamps are read locally on-device to validate completion timing, and other photo metadata is stripped before upload to iCloud.
 - **Microphone:** Used only while you record a voice note for a misbehavior report. The recording is stored in your household’s iCloud. In the app, only admins and the two members involved can play it.
-- **Local Network & Nearby Interaction:** Used optionally when an admin holds two iPhones together to transfer an iCloud household invite directly between devices.
+- **Local Network:** Used optionally when someone joins a household nearby, to find the admin’s iPhone and send the iCloud household invite directly between the two devices.
 - **Contacts (no permission needed):** If you tap **Choose from Contacts** to fill in payout details, Apple’s contact picker gives OzOChores only the name and the phone number or email you pick. The app cannot see the rest of your contacts.
 - **Notifications:** Used to deliver Apple Push Notifications for chore submissions, approvals, rejections, misbehavior reports, deductions, and weekly payouts.
 

@@ -1384,6 +1384,14 @@ enum DomainValidation {
         return url
     }
 
+    /// Finds an invite link in scanned or pasted text, which may include the message around it.
+    static func shareURL(in text: String) -> URL? {
+        text.split(whereSeparator: \.isWhitespace).lazy
+            .compactMap { URL(string: String($0)) }
+            .compactMap { try? validateShareURL($0) }
+            .first
+    }
+
     static func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
