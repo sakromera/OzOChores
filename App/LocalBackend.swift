@@ -830,6 +830,48 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
         }
     }
 
+    func recordEarlyPayment(_ payment: EarlyPayment) async throws -> HouseholdSnapshot {
+        try lock.withLock {
+            try requireAdminLocked()
+            let household = try requireHouseholdLocked()
+            guard payment.uid != household.adminUid && payment.uid != uid else {
+                throw AppError.validation("Family admins cannot pay rewards to themselves.")
+            }
+            if let existing = deductions[payment.id] {
+                guard existing.uid == payment.uid, existing.week == payment.week, existing.amountMinor == payment.amountMinor else {
+                    throw AppError.validation("This payment was already recorded as \(household.money(existing.amountMinor)). Undo it in the week’s activity to change it.")
+                }
+                return try snapshotLocked()
+            }
+            try DomainValidation.validateEarlyPayment(
+                payment,
+                target: rewardWeekLocked(uid: payment.uid, week: payment.week),
+                household: household
+            )
+            deductions[payment.id] = RewardDeduction(
+                id: payment.id,
+                uid: payment.uid,
+                reason: RewardDeduction.paymentReason(payment.method),
+                amountMinor: payment.amountMinor,
+                occurredAt: nowProvider(),
+                week: payment.week,
+                createdByUid: uid,
+                isPayment: true,
+                paymentMethod: payment.method
+            )
+            return try snapshotLocked()
+        }
+    }
+
+    private func rewardWeekLocked(uid targetUID: String, week: String) -> RewardWeek? {
+        RewardLedger.weeks(
+            submissions: Array(submissions.values),
+            payouts: Array(payouts.values),
+            deductions: Array(deductions.values),
+            adHocRewards: Array(adHocRewards.values)
+        ).first { $0.uid == targetUID && $0.week == week }
+    }
+
     func addAdHocReward(
         rewardId: String,
         uid targetUID: String,
@@ -1033,13 +1075,7 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
         guard week < household.week(containing: nowProvider()) else {
             throw AppError.validation("Only closed weeks can be paid.")
         }
-        let weeks = RewardLedger.weeks(
-            submissions: Array(submissions.values),
-            payouts: Array(payouts.values),
-            deductions: Array(deductions.values),
-            adHocRewards: Array(adHocRewards.values)
-        )
-        guard let target = weeks.first(where: { $0.uid == targetUID && $0.week == week }) else {
+        guard let target = rewardWeekLocked(uid: targetUID, week: week) else {
             throw AppError.validation("No rewards for this week.")
         }
         guard target.paidAt == nil else {
@@ -1048,7 +1084,7 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
         guard target.approvedMinor == expectedMinor else {
             throw AppError.validation("The weekly total changed. Check the latest balance.")
         }
-        guard target.pendingCount == 0, target.approvedMinor > 0 else {
+        guard target.isSettledEarly || (target.pendingCount == 0 && target.approvedMinor > 0) else {
             throw AppError.validation("Resolve all pending submissions and confirm there is a balance to pay.")
         }
     }

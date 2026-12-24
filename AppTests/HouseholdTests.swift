@@ -900,6 +900,185 @@ final class HouseholdTests: XCTestCase {
         } catch {}
     }
 
+    func testMidWeekPaymentsKeepTheWeekOpenAndOnlyTheRestIsDue() async throws {
+        let monday = try Date("2026-04-06T12:00:00Z", strategy: .iso8601)
+        let nextWeek = try Date("2026-04-14T12:00:00Z", strategy: .iso8601)
+        let (backend, approve) = try await makePaidFamily(startingAt: monday)
+        func week(_ key: String = "2026-04-05", in snapshot: HouseholdSnapshot) throws -> RewardWeek {
+            try XCTUnwrap(RewardLedger.weeks(
+                submissions: snapshot.submissions, payouts: snapshot.payouts,
+                deductions: snapshot.deductions, adHocRewards: snapshot.adHocRewards
+            ).first { $0.week == key })
+        }
+        func pay(_ id: String, _ amount: Int, to uid: String = "kid1", alreadyPaid: Int = 0) async throws -> HouseholdSnapshot {
+            try await backend.recordEarlyPayment(EarlyPayment(
+                id: id, uid: uid, week: "2026-04-05", amountMinor: amount,
+                alreadyPaidMinor: alreadyPaid, leftMinor: amount, method: .instapay
+            ))
+        }
+        func assertRefused(_ reason: String, line: UInt = #line, _ work: () async throws -> HouseholdSnapshot) async {
+            do { _ = try await work(); XCTFail("Expected refusal: \(reason)", line: line) } catch {
+                XCTAssertTrue(error.localizedDescription.contains(reason), error.localizedDescription, line: line)
+            }
+        }
+
+        _ = try await approve("s1", monday)
+        _ = try await approve("s2", monday)
+        backend.addMember(uid: "kid2", displayName: "Maya")
+        backend.switchUser(uid: "kid2")
+        await assertRefused("Only a household admin") { try await pay("p0", 1000) }
+        backend.switchUser(uid: "admin")
+        await assertRefused("is left to pay") { try await pay("p0", 10001) }
+        await assertRefused("greater than zero") { try await pay("p0", 0) }
+        await assertRefused("to themselves") { try await pay("p0", 1000, to: "admin") }
+
+        // Part of the week is paid, and a retry after a lost reply doesn't count twice
+        _ = try await pay("p1", 4000)
+        let retried = try week(in: try await pay("p1", 4000))
+        XCTAssertEqual([retried.earnedMinor, retried.earlyPaidMinor, retried.approvedMinor], [10000, 4000, 6000])
+        XCTAssertNil(retried.payoutId)
+        await assertRefused("already recorded as") { try await pay("p1", 3000) }
+        await assertRefused("is left to pay") { try await pay("p2", 6001, alreadyPaid: 4000) }
+
+        // Recording it again from a screen that hasn't seen the first payment is caught, even though it would fit
+        await assertRefused("just changed") { try await pay("p2", 4000) }
+
+        // The week is still open: more chores and deductions change what's left
+        _ = try await approve("s3", monday)
+        let open = try await backend.addDeduction(deductionId: "d1", uid: "kid1", reason: "Messy", amountMinor: 2000, occurredAt: monday)
+        let summary = RewardSummary(weeks: [try week(in: open)], currentWeek: "2026-04-05")
+        XCTAssertEqual([summary.thisWeekEarnedMinor, summary.thisWeekPaidMinor, summary.thisWeekMinor], [13000, 4000, 9000])
+        XCTAssertEqual([summary.paidMinor, summary.totalMinor], [4000, 13000])
+        XCTAssertEqual(try week(in: open).totalDeductedMinor, 2000)
+
+        // Only the rest is due when the week ends, and closing it locks the earlier payment too
+        backend.nowProvider = { nextWeek }
+        await assertRefused("weekly total changed") { try await backend.oneStepPay(uid: "kid1", week: "2026-04-05", expectedMinor: 13000) }
+        let closed = try await backend.oneStepPay(uid: "kid1", week: "2026-04-05", expectedMinor: 9000)
+        let total = RewardSummary(weeks: [try week(in: closed)], currentWeek: "2026-04-12")
+        XCTAssertEqual([total.paidMinor, total.totalMinor, total.owedMinor], [13000, 13000, 0])
+        await assertRefused("already locked or paid") { try await pay("p3", 100, alreadyPaid: 4000) }
+        await assertRefused("already been paid") { try await backend.removeDeduction(deductionId: "p1") }
+    }
+
+    func testAWeekFullyPaidEarlyCanBeUndoneOverpaidAndClosed() async throws {
+        let monday = try Date("2026-04-06T12:00:00Z", strategy: .iso8601)
+        let nextWeek = try Date("2026-04-14T12:00:00Z", strategy: .iso8601)
+        let (backend, approve) = try await makePaidFamily(startingAt: monday)
+        func weeks(_ snapshot: HouseholdSnapshot) -> [String: RewardWeek] {
+            Dictionary(uniqueKeysWithValues: RewardLedger.weeks(
+                submissions: snapshot.submissions, payouts: snapshot.payouts, deductions: snapshot.deductions
+            ).map { ($0.week, $0) })
+        }
+        func pay(_ id: String, _ amount: Int, sawLeft: Int? = nil) async throws -> RewardWeek? {
+            weeks(try await backend.recordEarlyPayment(EarlyPayment(
+                id: id, uid: "kid1", week: "2026-04-05", amountMinor: amount,
+                alreadyPaidMinor: 0, leftMinor: sawLeft ?? amount, method: nil
+            )))["2026-04-05"]
+        }
+
+        _ = try await approve("s1", monday)
+        let settled = try await pay("p1", 5000)
+        XCTAssertEqual(settled?.approvedMinor, 0)
+        XCTAssertEqual(settled?.isSettledEarly, true)
+
+        // A later deduction can't take back money that was already paid, and doesn't follow the member into the next week
+        let deducted = weeks(try await backend.addDeduction(deductionId: "d1", uid: "kid1", reason: "Messy", amountMinor: 1500, occurredAt: monday))
+        XCTAssertEqual(deducted["2026-04-05"]?.overpaidMinor, 1500)
+        XCTAssertEqual(deducted["2026-04-05"]?.approvedMinor, 0)
+        XCTAssertEqual(RewardSummary(weeks: Array(deducted.values), currentWeek: "2026-04-05").totalMinor, 3500)
+        backend.nowProvider = { nextWeek }
+        let later = weeks(try await approve("s2", nextWeek))
+        XCTAssertEqual(later["2026-04-12"]?.approvedMinor, 5000)
+
+        // Undoing puts back only what's still earned
+        let undone = weeks(try await backend.removeDeduction(deductionId: "p1"))
+        XCTAssertEqual(undone["2026-04-05"]?.approvedMinor, 3500)
+
+        // Money sent before the deduction arrived is recorded in full, but only when the admin confirms it's more than what's left.
+        // The week ended minutes ago, which doesn't matter as long as it isn't closed.
+        do { _ = try await pay("p2", 5000); XCTFail("Expected a warning about the changed balance") } catch {}
+        let sentInFull = try await pay("p2", 5000, sawLeft: 3500)
+        XCTAssertEqual(sentInFull?.overpaidMinor, 1500)
+        _ = try await backend.removeDeduction(deductionId: "p2")
+        let repaid = try await pay("p3", 3500)
+        XCTAssertEqual(repaid?.isSettledEarly, true)
+
+        // With nothing left to send, the week can still be closed and its photos cleared
+        let closed = try await backend.oneStepPay(uid: "kid1", week: "2026-04-05", expectedMinor: 0)
+        XCTAssertEqual(closed.payouts.first { $0.week == "2026-04-05" }?.paidMinor, 0)
+        let purged = try await backend.purgePaidWeekPhotos(uid: "kid1", week: "2026-04-05")
+        XCTAssertEqual(purged.submissions.first { $0.id == "s1" }?.photosPurged, true)
+    }
+
+    func testMidWeekPaymentsNotifyAsPaymentsAndOlderCachesStillLoad() throws {
+        let household = Household(id: "h1", name: "Omera", currency: "EGP", digits: 2, timeZone: "UTC", createdAt: .distantPast, adminUid: "dad")
+        let people = [
+            Member(id: "dad", displayName: "Dad", role: "admin"),
+            Member(id: "mom", displayName: "Mom", role: "admin"),
+            Member(id: "kid", displayName: "Omar", role: "member"),
+        ]
+        let payment = RewardDeduction(
+            id: "p1", uid: "kid", reason: RewardDeduction.paymentReason(.instapay), amountMinor: 4000, occurredAt: .now,
+            week: "2026-12-20", createdByUid: "dad", isPayment: true, paymentMethod: .instapay
+        )
+        func events(for index: Int, from before: [RewardDeduction], to after: [RewardDeduction], payouts: [RewardPayout] = []) -> [String] {
+            func snapshot(_ deductions: [RewardDeduction], _ payouts: [RewardPayout]) -> HouseholdSnapshot {
+                HouseholdSnapshot(
+                    uid: people[index].id, household: household, member: people[index], isOwner: index == 0,
+                    members: people, chores: [], submissions: [], payouts: payouts, deductions: deductions
+                )
+            }
+            return HouseholdChangeDetector.detect(previous: snapshot(before, []), current: snapshot(after, payouts))
+                .map { "\($0.title) | \($0.body)" }
+        }
+        let amount = household.money(4000)
+        let recorded = try XCTUnwrap(events(for: 2, from: [], to: [payment]).first)
+        XCTAssertTrue(recorded.hasPrefix("Reward paid: \(amount) | Paid early via InstaPay"), recorded)
+        XCTAssertTrue(recorded.contains("still open"), recorded)
+        XCTAssertEqual(events(for: 2, from: [payment], to: []).first?.hasPrefix("Payment undone: \(amount)"), true)
+        XCTAssertEqual(events(for: 1, from: [], to: [payment]).first?.hasPrefix("Dad paid Omar \(amount)"), true)
+        XCTAssertEqual(events(for: 0, from: [], to: [payment]), [])
+
+        // Closing a week that was already fully paid never announces a payment of zero
+        let closed = RewardPayout(
+            id: "2026-12-20_kid", uid: "kid", week: "2026-12-20", state: "paid", payoutId: "x",
+            lockedMinor: 0, paidAt: .now, paidMinor: 0, paidByUid: "dad"
+        )
+        XCTAssertEqual(events(for: 2, from: [payment], to: [payment], payouts: [closed]).first?.hasPrefix("Week closed"), true)
+
+        // Deductions saved before mid-week payments existed stay deductions
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(payment)) as? [String: Any])
+        json["isPayment"] = nil
+        json["paymentMethod"] = nil
+        let older = try JSONDecoder().decode(RewardDeduction.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertFalse(older.isPayment)
+        XCTAssertEqual(older.amountMinor, 4000)
+    }
+
+    /// An admin and one member with a 50.00 chore, plus a helper that submits and approves it for a given day.
+    private func makePaidFamily(
+        startingAt start: Date
+    ) async throws -> (LocalBackend, (_ id: String, _ day: Date) async throws -> HouseholdSnapshot) {
+        let before = makeJPEG(color: .systemIndigo), after = makeJPEG(color: .systemMint)
+        let backend = LocalBackend(uid: "admin")
+        backend.nowProvider = { start }
+        _ = try await backend.createHousehold(displayName: "Admin", name: "Omera", currency: "EGP", timeZone: "UTC")
+        backend.addMember(uid: "kid1", displayName: "Omar")
+        _ = try await backend.saveChore(
+            choreId: "c1", isNew: true, title: "Dishes", amountMinor: 5000, details: nil, dailyLimit: nil, dailyLimitScope: .perMember
+        )
+        return (backend, { id, day in
+            backend.switchUser(uid: "kid1")
+            _ = try await backend.submit(
+                submissionId: id, choreId: "c1", beforeCapturedAt: day.addingTimeInterval(-600), afterCapturedAt: day,
+                expectedMinor: 5000, before: before, after: after
+            )
+            backend.switchUser(uid: "admin")
+            return try await backend.review(submissionId: id, status: .approved, revision: 0, rejectionReason: nil)
+        })
+    }
+
     func testInstaPayAndTeldaPayoutParsingAndSecurity() throws {
         // Multi-line share sheet text from InstaPay mobile app
         let rawShare = """
@@ -924,6 +1103,20 @@ final class HouseholdTests: XCTestCase {
         XCTAssertThrowsError(try PayoutInputParser.parse(method: .instapay, rawDestination: "https://ipn.eg:8443/S/alice/instapay/2DcFGv"))
         XCTAssertThrowsError(try PayoutInputParser.parse(method: .instapay, rawDestination: "https://evil.com/pay"))
         XCTAssertThrowsError(try PayoutInputParser.parse(method: .instapay, rawDestination: "https://ipn.eg/S/alice/instapay/2DcFGv\nbob@instapay"))
+
+        // The link in an InstaPay QR code carries a signature that has to survive untouched, with nothing added to it
+        let qr = "https://ipn.eg/C/Q/Omar.Ali/instapay?ISIGN=CzdxuQ9z5WXzjznxt4ttXVtnganfI3XVQ79J4Yc7/c2rl5GZr9MFRZPvWdFX6409+8ehiX+DlbXjH2nBJ5sdrUv3sXlPMyUlM095sfc="
+        let qrLink = try PayoutInputParser.parse(method: .instapay, rawDestination: qr)
+        XCTAssertEqual(qrLink.destination, qr)
+        XCTAssertEqual(qrLink.label, "omar.ali@instapay")
+        for altered in [
+            "https://ipn.eg/C/Q/omar/instapay", "https://ipn.eg/C/Q/omar/instapay?ISIGN=",
+            "https://ipn.eg/C/Q/omar/instapay?ISIGN=abc&AMOUNT=500", "https://ipn.eg.evil.com/C/Q/omar/instapay?ISIGN=abc",
+            "https://ipn.eg/C/Q/omar/instapay?ISIGN=abc%", "https://ipn.eg/C//Q/omar/instapay?ISIGN=abc",
+            "https://ipn.eg/C/Q/%256Fmar/instapay?ISIGN=abc",
+        ] {
+            XCTAssertThrowsError(try PayoutInputParser.parse(method: .instapay, rawDestination: altered), altered)
+        }
 
         // Explicit default HTTPS port :443 normalizes cleanly
         let instaPort443 = try PayoutInputParser.parse(method: .instapay, rawDestination: "https://ipn.eg:443/S/alice/instapay/2DcFGv")
@@ -966,6 +1159,82 @@ final class HouseholdTests: XCTestCase {
         XCTAssertThrowsError(try PayoutInputParser.parse(method: .customLink, rawDestination: "http://revolut.me/omar"))
     }
 
+    func testInstaPayAcceptsCardAndMobileNumbersAndKeepsCardsPrivate() throws {
+        func instapay(_ raw: String) throws -> String? {
+            try PayoutInputParser.parse(method: .instapay, rawDestination: raw).destination
+        }
+        // Cards: typed with spaces, dashes, or Arabic digits, and checked for typos
+        let card = "4111111111111111"
+        for typed in ["4111 1111 1111 1111", "4111-1111-1111-1111", "٤١١١ ١١١١ ١١١١ ١١١١"] {
+            XCTAssertEqual(try instapay(typed), card, typed)
+        }
+        for wrong in ["4111 1111 1111 1112", "4111 1111 1111 111", "0000 0000 0000 0000", "4111 1111 1111 1111 123"] {
+            XCTAssertThrowsError(try instapay(wrong), wrong)
+        }
+
+        // Mobile numbers: every way a contact card stores them, including the invisible marks iOS adds
+        for saved in [
+            "010 1234 5678", "+20 10 1234 5678", "0020 10 12345678", "+20 010 1234 5678", "٠١٠١٢٣٤٥٦٧٨",
+            "\u{202A}+20 10 1234 5678\u{202C}", "\u{2066}010\u{2011}1234\u{2011}5678\u{2069}", "(010)\u{00A0}1234-5678",
+        ] {
+            XCTAssertEqual(try instapay(saved), "01012345678", saved)
+            XCTAssertEqual(try PayoutInputParser.parse(method: .mobileWallet, rawDestination: saved).destination, "01012345678", saved)
+        }
+        for wrong in ["+1 555 123 4567", "02 2345 6789", "013 1234 5678", "010 1234 567"] {
+            XCTAssertThrowsError(try instapay(wrong), wrong)
+        }
+
+        // Links that name a person open InstaPay on them, exactly as InstaPay wrote them
+        let egyptHouse = Household(name: "Omera", currency: "EGP", digits: 2, timeZone: "Africa/Cairo", createdAt: .distantPast)
+        func plan(_ destination: String) -> PayoutLaunchPlan {
+            PayoutActionBuilder.launchPlan(
+                config: MemberPayoutConfig(method: .instapay, destination: destination, label: nil),
+                amountMinor: 15000, household: egyptHouse, weekKey: "2026-12-13", memberName: "Omar"
+            )
+        }
+        for link in [
+            "https://ipn.eg/S/omar/instapay/2DcFGv", "https://ipn.eg/C/Q/omar/instapay?ISIGN=MEQCIA+b/c9Qzw==",
+            "https://ipn.eg/C/Q/omar/instapay?ISIGN=MEQCIA%2Bb%2Fc9Qzw%3D%3D",
+        ] {
+            XCTAssertEqual(plan(link).launchURL?.absoluteString, link)
+            XCTAssertNil(plan(link).appStoreID)
+        }
+
+        // The full card number is only shown where it's needed to pay, and is what gets copied
+        let summary = MemberPayoutConfig(method: .instapay, destination: card, label: nil).summaryText
+        XCTAssertEqual(summary, "InstaPay · Card ending in 1111")
+        let cardPlan = plan(card)
+        XCTAssertEqual(cardPlan.recipientToCopyOnLaunch, card)
+        XCTAssertEqual(cardPlan.copyItems.first?.displayValue, "4111 1111 1111 1111")
+        XCTAssertFalse(cardPlan.guidance.contains(card))
+        for destination in [card, "01012345678", "omar@instapay"] {
+            XCTAssertEqual(plan(destination).recipientToCopyOnLaunch, destination)
+            // InstaPay rejects any link that doesn't name a person, so none is opened
+            XCTAssertNil(plan(destination).launchURL)
+            XCTAssertEqual(plan(destination).appStoreID, "1592108795")
+        }
+
+        // Card numbers never reach the offline copy on disk. Other payout details do.
+        let link = "https://ipn.eg/S/omar/instapay/2DcFGv"
+        let me = Member(id: "cache-test", displayName: "Dad", role: "admin", payoutMethod: .instapay, payoutDestination: card)
+        let kid = Member(id: "kid", displayName: "Omar", role: "member", payoutMethod: .instapay, payoutDestination: link, payoutLabel: "omar@instapay")
+        HouseholdCacheStore.shared.save(snapshot: HouseholdSnapshot(
+            uid: me.id, household: egyptHouse, member: me, isOwner: true, members: [me, kid], chores: [], submissions: [], payouts: []
+        ), syncedAt: .now)
+        defer { HouseholdCacheStore.shared.remove(uid: me.id) }
+        let cached = try XCTUnwrap(HouseholdCacheStore.shared.load(uid: me.id)?.snapshot)
+        XCTAssertNil(cached.member.payoutDestination)
+        let waiting = try XCTUnwrap(cached.member.payoutConfig)
+        XCTAssertEqual(waiting.summaryText, summary)
+        let waitingPlan = PayoutActionBuilder.launchPlan(
+            config: waiting, amountMinor: 15000, household: egyptHouse, weekKey: "2026-12-13", memberName: "Omar"
+        )
+        XCTAssertEqual(waitingPlan.blockingWarning, "Waiting to sync the card number.")
+        XCTAssertNil(waitingPlan.launchURL)
+        XCTAssertEqual(cached.members.map(\.payoutDestination), [nil, link])
+        XCTAssertEqual(cached.members.map(\.payoutMethod), [.instapay, .instapay])
+    }
+
     func testCurrencyAwareOrderingAndLaunchPlanGeneration() throws {
         XCTAssertEqual(
             PayoutMethodKind.primaryMethods(for: "EGP"),
@@ -996,6 +1265,7 @@ final class HouseholdTests: XCTestCase {
             memberName: "Omar"
         )
         XCTAssertEqual(instaPlan.launchURL?.absoluteString, "https://ipn.eg/S/omar/instapay/2DcFGv")
+        XCTAssertNil(instaPlan.appStoreID)
         XCTAssertTrue(instaPlan.autoCopyAmountOnLaunch)
         XCTAssertEqual(instaPlan.clipboardAmount, "150")
 

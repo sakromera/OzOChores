@@ -144,7 +144,8 @@ struct HomeView: View {
             let thisWeek = personWeeks.first { $0.week == currentWeek }
             return (person, summary, thisWeek)
         }
-        let familyThisWeek = memberSummaries.reduce(0) { $0 + $1.1.thisWeekMinor }
+        let familyThisWeek = memberSummaries.reduce(0) { $0 + $1.1.thisWeekEarnedMinor }
+        let familyPaidThisWeek = memberSummaries.reduce(0) { $0 + $1.1.thisWeekPaidMinor }
         let familyReadyToPay = memberSummaries.reduce(0) { $0 + $1.1.readyToPayMinor }
         let familyDeductedThisWeek = memberSummaries.reduce(0) { $0 + ($1.2?.totalDeductedMinor ?? 0) }
         let recentItems = recentFamilyActivity()
@@ -185,6 +186,7 @@ struct HomeView: View {
                         theme: themeManager.theme,
                         weekLabel: household.weekRangeLabel(for: currentWeek),
                         familyThisWeekText: household.money(familyThisWeek),
+                        paidText: familyPaidThisWeek > 0 ? household.money(familyPaidThisWeek) : nil,
                         readyToPayText: household.money(familyReadyToPay),
                         hasReadyToPay: familyReadyToPay > 0,
                         pendingCount: pendingSubmissions.count,
@@ -319,7 +321,7 @@ struct HomeView: View {
                                 }
                                 Spacer()
                                 VStack(alignment: .trailing, spacing: 2) {
-                                    Text(household.money(summary.thisWeekMinor))
+                                    Text(household.money(summary.thisWeekEarnedMinor))
                                         .font(.subheadline.weight(.semibold))
                                         .monospacedDigit()
                                         .foregroundStyle(.primary)
@@ -474,6 +476,7 @@ struct HomeView: View {
         if pending > 0 { parts.append("\(pending) pending") }
         if bonuses > 0 { parts.append(household.signedMoney(bonuses)) }
         if deducted > 0 { parts.append("-\(household.money(deducted))") }
+        if let paid = thisWeek?.earlyPaidMinor, paid > 0 { parts.append("\(household.money(paid)) paid") }
         return parts.joined(separator: " · ")
     }
 
@@ -503,7 +506,8 @@ struct HomeView: View {
     private func memberBody(currentWeek: String, now: Date) -> some View {
         let myWeeks = store.weeks.filter { $0.uid == store.uid }
         let thisWeek = myWeeks.first { $0.week == currentWeek }
-        let earned = thisWeek?.approvedMinor ?? 0
+        let earned = thisWeek?.earnedMinor ?? 0
+        let alreadyPaid = thisWeek?.earlyPaidMinor ?? 0
         let pending = thisWeek?.pendingMinor ?? 0
         let bonuses = thisWeek?.bonusMinor ?? 0
         let deducted = thisWeek?.totalDeductedMinor ?? 0
@@ -537,6 +541,7 @@ struct HomeView: View {
                             pendingText: household.money(pending),
                             adHocText: bonuses > 0 ? household.signedMoney(bonuses) : nil,
                             deductedText: deducted > 0 ? household.money(deducted) : nil,
+                            paidText: alreadyPaid > 0 ? household.money(alreadyPaid) : nil,
                             approvedCount: doneCount,
                             pendingCount: pendingCount
                         )
@@ -761,6 +766,7 @@ private struct AdminPulseCard: View {
     let theme: AppTheme
     let weekLabel: String
     let familyThisWeekText: String
+    let paidText: String?
     let readyToPayText: String
     let hasReadyToPay: Bool
     let pendingCount: Int
@@ -779,6 +785,11 @@ private struct AdminPulseCard: View {
                         .foregroundStyle(.white)
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
+                    if let paidText {
+                        Text("Already paid \(paidText)")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.9))
+                    }
                 }
                 Spacer(minLength: 8)
                 Image(systemName: "chevron.right.circle.fill")
@@ -931,7 +942,7 @@ private struct MemberActivityHistoryView: View {
         }
         let deductions: [RewardDeduction] = {
             guard filter == .all || filter == .deductions else { return [] }
-            return store.deductions.filter { $0.uid == store.uid }
+            return store.deductions.filter { $0.uid == store.uid && (filter == .all || !$0.isPayment) }
         }()
         let items = (submissions.map(HomeActivityItem.submission) + adHocItems + deductions.map(HomeActivityItem.deduction))
             .sorted { $0.date > $1.date }

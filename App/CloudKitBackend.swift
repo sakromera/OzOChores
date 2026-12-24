@@ -146,6 +146,8 @@ protocol HouseholdBackend: AnyObject, Sendable {
         occurredAt: Date
     ) async throws -> HouseholdSnapshot
     func removeDeduction(deductionId: String) async throws -> HouseholdSnapshot
+    /// Records money handed over for the current week without closing it. Undone with `removeDeduction`.
+    func recordEarlyPayment(_ payment: EarlyPayment) async throws -> HouseholdSnapshot
     func addAdHocReward(
         rewardId: String,
         uid: String,
@@ -177,10 +179,10 @@ actor CloudKitBackend: HouseholdBackend {
 
     private static let metadataKeys: [CKRecord.FieldKey] = [
         "name", "currency", "digits", "timeZone", "createdAt", "adminUid", "rulesJson",
-        "uid", "displayName", "role", "memberActive", "payoutMethod", "payoutDestination", "payoutLabel",
+        "uid", "displayName", "role", "memberActive", "payoutMethod", "payoutDestination", "payoutCardNumber", "payoutLabel",
         "title", "amountMinor", "active", "details", "dailyLimit", "dailyLimitScope", "shortTaskThresholdMinutes",
         "choreId", "status", "completedAt", "submittedAt", "reviewedAt", "reviewedByUid", "week", "revision", "fingerprint", "rejectionReason", "adminComment", "reviewHistoryJson", "originalAmountMinor", "photosPurged", "beforeCapturedAt", "afterCapturedAt", "beforePhotoIds", "afterPhotoIds",
-        "reason", "occurredAt", "createdByUid", "reversedAt", "reversedByUid", "reversalReason",
+        "reason", "occurredAt", "createdByUid", "isPayment", "reversedAt", "reversedByUid", "reversalReason",
         "state", "payoutId", "lockedMinor", "paidAt", "paidMinor", "paidByUid", "paymentMethod", "touchNonce",
     ]
 
@@ -794,7 +796,10 @@ actor CloudKitBackend: HouseholdBackend {
                 throw AppError.accountChanged
             }
             targetRecord["payoutMethod"] = parsed?.method.rawValue as CKRecordValue?
-            targetRecord["payoutDestination"] = parsed?.destination as CKRecordValue?
+            // Card numbers go in a field that's encrypted on this device before it's sent to iCloud.
+            let card = PayoutInputParser.cardNumber(from: parsed?.destination)
+            targetRecord["payoutDestination"] = (card == nil ? parsed?.destination : nil) as CKRecordValue?
+            targetRecord.encryptedValues["payoutCardNumber"] = card as CKRecordValue?
             targetRecord["payoutLabel"] = parsed?.label as CKRecordValue?
             let confirmed = try await saveRecords([targetRecord], in: context.database)
             return try snapshotAfterCommit(saving: confirmed, deleting: [], context: context)
@@ -1638,6 +1643,98 @@ actor CloudKitBackend: HouseholdBackend {
         )
     }
 
+    /// A member's week worked out from records read just now. Saving the week's payout record from this same read fails
+    /// if anything about the week changed in between.
+    private func freshRewardWeek(
+        uid: String,
+        week: String,
+        context: Context
+    ) async throws -> (records: [CKRecord], snapshot: HouseholdSnapshot, target: RewardWeek?) {
+        let records = try await fetchAllMetadataRecords(in: context.database, zoneID: context.zoneID, incremental: false)
+        guard let householdRecord = records.first(where: { $0.recordType == RecordType.household }) else {
+            throw AppError.message("Household record not found in iCloud.")
+        }
+        let household = try parseHousehold(householdRecord)
+        if uid == household.adminUid || uid == context.uid {
+            throw AppError.validation("Family admins cannot pay rewards to themselves.")
+        }
+        let members = records.filter { $0.recordType == RecordType.member }.compactMap { try? parseMember($0) }
+        let caller = members.first { $0.id == context.uid }
+        guard context.isOwner || (caller?.active == true && caller?.isAdmin == true) else {
+            throw AppError.validation("Only a household admin can manage payments.")
+        }
+        let member = caller ?? Member(id: context.uid, displayName: "Admin", role: "admin")
+        let snapshot = try buildSnapshot(
+            records: records,
+            uid: context.uid,
+            isOwner: context.isOwner,
+            household: household,
+            member: member,
+            members: members
+        )
+        let target = RewardLedger.weeks(
+            submissions: snapshot.submissions,
+            payouts: snapshot.payouts,
+            deductions: snapshot.deductions,
+            adHocRewards: snapshot.adHocRewards
+        ).first { $0.uid == uid && $0.week == week }
+        return (records, snapshot, target)
+    }
+
+    func recordEarlyPayment(_ payment: EarlyPayment) async throws -> HouseholdSnapshot {
+        do {
+            let context = try requireContext()
+            guard context.isAdmin else {
+                throw AppError.validation("Only a household admin can record payments.")
+            }
+            // The money may already be sent, so a change to the week at the same moment is retried instead of failing.
+            for attempt in 0..<3 {
+                let (records, snapshot, target) = try await freshRewardWeek(uid: payment.uid, week: payment.week, context: context)
+                if let existing = snapshot.deductions.first(where: { $0.id == payment.id }) {
+                    guard existing.uid == payment.uid, existing.week == payment.week, existing.amountMinor == payment.amountMinor else {
+                        throw AppError.validation("This payment was already recorded as \(snapshot.household.money(existing.amountMinor)). Undo it in the week’s activity to change it.")
+                    }
+                    return snapshot
+                }
+                try DomainValidation.validateEarlyPayment(payment, target: target, household: snapshot.household)
+
+                let record = CKRecord(
+                    recordType: RecordType.deduction,
+                    recordID: deductionRecordID(payment.id, zoneID: context.zoneID)
+                )
+                record["uid"] = payment.uid as CKRecordValue
+                record["reason"] = RewardDeduction.paymentReason(payment.method) as CKRecordValue
+                record["amountMinor"] = Int64(payment.amountMinor) as CKRecordValue
+                record["occurredAt"] = Date() as CKRecordValue
+                record["week"] = payment.week as CKRecordValue
+                record["createdByUid"] = context.uid as CKRecordValue
+                record["isPayment"] = Int64(1) as CKRecordValue
+                record["paymentMethod"] = payment.method?.rawValue as CKRecordValue?
+
+                let ledgerID = payoutRecordID(uid: payment.uid, week: payment.week, zoneID: context.zoneID)
+                let ledger: CKRecord
+                if let existing = records.first(where: { $0.recordID == ledgerID })?.copy() as? CKRecord {
+                    ledger = existing
+                } else {
+                    ledger = CKRecord(recordType: RecordType.payout, recordID: ledgerID)
+                    ledger["uid"] = payment.uid as CKRecordValue
+                    ledger["week"] = payment.week as CKRecordValue
+                    ledger["state"] = "open" as CKRecordValue
+                }
+                ledger["touchNonce"] = UUID().uuidString as CKRecordValue
+                do {
+                    let confirmed = try await saveRecords([record, ledger], in: context.database)
+                    return try snapshotAfterCommit(saving: confirmed, deleting: [], context: context)
+                } catch let ckError as CKError where attempt < 2 && isRetryableServerConflict(ckError) {
+                    continue
+                }
+            }
+            throw AppError.message("Could not record the payment because this week keeps changing. Please try again.")
+        } catch {
+            throw mapError(error)
+        }
+    }
+
     private func transitionOpenWeekToPayout(
         uid: String,
         week: String,
@@ -1650,36 +1747,11 @@ actor CloudKitBackend: HouseholdBackend {
             guard context.isAdmin else {
                 throw AppError.validation("Only a household admin can manage payments.")
             }
-            let records = try await fetchAllMetadataRecords(in: context.database, zoneID: context.zoneID, incremental: false)
-            guard let householdRecord = records.first(where: { $0.recordType == RecordType.household }) else {
-                throw AppError.message("Household record not found in iCloud.")
-            }
-            let household = try parseHousehold(householdRecord)
-            guard week < household.week(containing: Date()) else {
+            let (records, snapshot, target) = try await freshRewardWeek(uid: uid, week: week, context: context)
+            guard week < snapshot.household.week(containing: Date()) else {
                 throw AppError.validation("Only closed weeks can be paid.")
             }
-
-            let members = records.filter { $0.recordType == RecordType.member }.compactMap { try? parseMember($0) }
-            if uid == household.adminUid || uid == context.uid {
-                throw AppError.validation("Family admins cannot pay rewards to themselves.")
-            }
-            let member = members.first(where: { $0.id == context.uid }) ?? Member(id: context.uid, displayName: "Admin", role: "admin")
-            let snapshot = try buildSnapshot(
-                records: records,
-                uid: context.uid,
-                isOwner: context.isOwner,
-                household: household,
-                member: member,
-                members: members
-            )
-
-            let weeks = RewardLedger.weeks(
-                submissions: snapshot.submissions,
-                payouts: snapshot.payouts,
-                deductions: snapshot.deductions,
-                adHocRewards: snapshot.adHocRewards
-            )
-            guard let target = weeks.first(where: { $0.uid == uid && $0.week == week }) else {
+            guard let target else {
                 throw AppError.validation("No rewards for this week.")
             }
             guard target.paidAt == nil else {
@@ -1688,7 +1760,7 @@ actor CloudKitBackend: HouseholdBackend {
             guard target.approvedMinor == expectedMinor else {
                 throw AppError.validation("The weekly total changed. Check the latest balance.")
             }
-            guard target.pendingCount == 0, target.approvedMinor > 0 else {
+            guard target.isSettledEarly || (target.pendingCount == 0 && target.approvedMinor > 0) else {
                 throw AppError.validation("Resolve all pending submissions and confirm there is a balance to pay.")
             }
             if markPaidImmediately && target.payoutId != nil {
@@ -2298,7 +2370,7 @@ actor CloudKitBackend: HouseholdBackend {
             role: role,
             active: activeFlag != 0,
             payoutMethod: PayoutMethodKind.decodeLenient(record["payoutMethod"] as? String),
-            payoutDestination: record["payoutDestination"] as? String,
+            payoutDestination: record["payoutDestination"] as? String ?? record.encryptedValues["payoutCardNumber"] as? String,
             payoutLabel: record["payoutLabel"] as? String
         )
     }
@@ -2404,7 +2476,9 @@ actor CloudKitBackend: HouseholdBackend {
             amountMinor: Int(amountMinor),
             occurredAt: occurredAt,
             week: week,
-            createdByUid: record["createdByUid"] as? String ?? ""
+            createdByUid: record["createdByUid"] as? String ?? "",
+            isPayment: (record["isPayment"] as? Int64 ?? 0) != 0,
+            paymentMethod: PayoutMethodKind.decodeLenient(record["paymentMethod"] as? String)
         )
     }
 

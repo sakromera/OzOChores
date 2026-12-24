@@ -550,6 +550,13 @@ final class ChoresStore: ObservableObject {
         applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
     }
 
+    func recordEarlyPayment(_ payment: EarlyPayment) async throws {
+        let token = sessionGeneration
+        let snapshot = try await backend.recordEarlyPayment(payment)
+        guard sessionGeneration == token else { return }
+        applySnapshot(snapshot, version: allocateVersion(), syncedAt: Date(), offline: false)
+    }
+
     func removeDeduction(deductionId: String) async throws {
         let token = sessionGeneration
         let snapshot = try await backend.removeDeduction(deductionId: deductionId)

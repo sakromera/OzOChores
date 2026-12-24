@@ -668,7 +668,8 @@ struct AdminCompletedChoresView: View {
         let filteredDeductions: [RewardDeduction] = {
             guard statusFilter == .all || statusFilter == .deductions else { return [] }
             return store.deductions.filter { deduction in
-                selectedMemberID.isEmpty || deduction.uid == selectedMemberID
+                (selectedMemberID.isEmpty || deduction.uid == selectedMemberID)
+                    && (statusFilter == .all || !deduction.isPayment)
             }
         }()
 
@@ -692,9 +693,11 @@ struct AdminCompletedChoresView: View {
         let activeBonuses = filteredAdHoc.filter { !$0.isReversed && $0.amountMinor > 0 }
         let activeNegativeAdjustments = filteredAdHoc.filter { !$0.isReversed && $0.amountMinor < 0 }
         let bonusMinor = activeBonuses.reduce(0) { $0 + $1.amountMinor }
-        let totalDeductedMinor = filteredDeductions.reduce(0) { $0 + $1.amountMinor }
+        let penalties = filteredDeductions.filter { !$0.isPayment }
+        let earlyPayments = filteredDeductions.filter(\.isPayment)
+        let totalDeductedMinor = penalties.reduce(0) { $0 + $1.amountMinor }
             + activeNegativeAdjustments.reduce(0) { $0 + (-$1.amountMinor) }
-        let totalDeductionCount = filteredDeductions.count + activeNegativeAdjustments.count
+        let totalDeductionCount = penalties.count + activeNegativeAdjustments.count
         let approvedCount = filteredSubmissions.filter { $0.status == .approved }.count
         let pendingCount = filteredSubmissions.filter { $0.status == .pending }.count
 
@@ -753,9 +756,16 @@ struct AdminCompletedChoresView: View {
                                     deductions: filteredDeductions,
                                     adHocRewards: filteredAdHoc
                                 )
-                                let netSum = ledgerWeeks.reduce(0) { $0 + $1.approvedMinor }
+                                let netSum = ledgerWeeks.reduce(0) { $0 + $1.earnedMinor }
                                 LabeledContent("Net rewards", value: household.money(netSum))
                                     .bold()
+                            }
+                            if !earlyPayments.isEmpty {
+                                LabeledContent(
+                                    "Paid mid-week (\(earlyPayments.count))",
+                                    value: household.money(earlyPayments.reduce(0) { $0 + $1.amountMinor })
+                                )
+                                .foregroundStyle(.blue)
                             }
                         }
 
@@ -810,7 +820,7 @@ struct AdminCompletedChoresView: View {
                                         )
                                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                             if !weekLocked {
-                                                Button("Remove", role: .destructive) {
+                                                Button(deduction.isPayment ? "Undo" : "Remove", role: .destructive) {
                                                     confirmingDeleteDeduction = deduction
                                                 }
                                             }
@@ -828,18 +838,18 @@ struct AdminCompletedChoresView: View {
         .navigationTitle("Family Activity")
         .navigationBarTitleDisplayMode(.inline)
         .confirmationDialog(
-            "Remove deduction?",
+            confirmingDeleteDeduction?.removalTitle ?? "",
             isPresented: Binding(get: { confirmingDeleteDeduction != nil }, set: { if !$0 { confirmingDeleteDeduction = nil } }),
             titleVisibility: .visible,
             presenting: confirmingDeleteDeduction
         ) { deduction in
-            Button("Remove deduction", role: .destructive) {
+            Button(deduction.removalButton, role: .destructive) {
                 operation.run {
                     try await store.removeDeduction(deductionId: deduction.id)
                 }
             }
         } message: { deduction in
-            Text("Removing “\(deduction.reason)” restores \(household.money(deduction.amountMinor)) to \(store.name(for: deduction.uid))’s week of \(household.weekRangeLabel(for: deduction.week)).")
+            Text(deduction.removalMessage(memberName: store.name(for: deduction.uid), household: household))
         }
         .alert(
             "Reverse ad-hoc reward?",
@@ -1029,22 +1039,24 @@ struct DeductionActivityRow: View {
     let deduction: RewardDeduction
     let memberName: String
 
+    private var tint: Color { deduction.isPayment ? .blue : .red }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 HStack(spacing: 6) {
-                    Image(systemName: "minus.circle.fill")
-                        .foregroundStyle(.red)
+                    Image(systemName: deduction.isPayment ? "banknote.fill" : "minus.circle.fill")
+                        .foregroundStyle(tint)
                     Text(deduction.reason)
                         .font(.body.weight(.medium))
                 }
                 Spacer()
-                Text("-\(household.money(deduction.amountMinor))")
+                Text("\(deduction.isPayment ? "" : "-")\(household.money(deduction.amountMinor))")
                     .font(.subheadline.weight(.semibold))
                     .monospacedDigit()
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(tint)
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 6) {
@@ -1069,14 +1081,14 @@ struct DeductionActivityRow: View {
     }
 
     private var deductionBadge: some View {
-        Text("Deduction")
+        Text(deduction.isPayment ? "Payment" : "Deduction")
             .font(.caption2.weight(.semibold))
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
-            .background(Color.red.opacity(0.15), in: Capsule())
-            .foregroundStyle(.red)
+            .background(tint.opacity(0.15), in: Capsule())
+            .foregroundStyle(tint)
     }
 }
 

@@ -783,6 +783,60 @@ struct RewardDeduction: Identifiable, Equatable, Codable, Sendable {
     let occurredAt: Date
     let week: String
     let createdByUid: String
+    /// True for money already handed over while the week is still open, which isn't a penalty. It's stored with deductions
+    /// because both lower what's left to pay, so app versions from before mid-week payments still pay only the rest.
+    let isPayment: Bool
+    let paymentMethod: PayoutMethodKind?
+
+    init(
+        id: String,
+        uid: String,
+        reason: String,
+        amountMinor: Int,
+        occurredAt: Date,
+        week: String,
+        createdByUid: String,
+        isPayment: Bool = false,
+        paymentMethod: PayoutMethodKind? = nil
+    ) {
+        self.id = id
+        self.uid = uid
+        self.reason = reason
+        self.amountMinor = amountMinor
+        self.occurredAt = occurredAt
+        self.week = week
+        self.createdByUid = createdByUid
+        self.isPayment = isPayment
+        self.paymentMethod = paymentMethod
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        uid = try c.decode(String.self, forKey: .uid)
+        reason = try c.decode(String.self, forKey: .reason)
+        amountMinor = try c.decode(Int.self, forKey: .amountMinor)
+        occurredAt = try c.decode(Date.self, forKey: .occurredAt)
+        week = try c.decode(String.self, forKey: .week)
+        createdByUid = try c.decode(String.self, forKey: .createdByUid)
+        isPayment = try c.decodeIfPresent(Bool.self, forKey: .isPayment) ?? false
+        paymentMethod = PayoutMethodKind.decodeLenient(try c.decodeIfPresent(String.self, forKey: .paymentMethod))
+    }
+
+    /// Also what app versions from before mid-week payments show for it.
+    static func paymentReason(_ method: PayoutMethodKind?) -> String {
+        method.map { "Paid early via \($0.displayName)" } ?? "Paid early"
+    }
+
+    var removalTitle: String { isPayment ? "Undo this payment?" : "Remove deduction?" }
+    var removalButton: String { isPayment ? "Undo payment" : "Remove deduction" }
+
+    func removalMessage(memberName: String, household: Household) -> String {
+        let amount = household.money(amountMinor), range = household.weekRangeLabel(for: week)
+        return isPayment
+            ? "The \(amount) recorded for \(memberName), \(range), will no longer count as paid. This doesn’t return money you already sent."
+            : "Removing “\(reason)” restores \(amount) to \(memberName)’s week of \(range)."
+    }
 }
 
 /// One-off admin reward (positive bonus or negative adjustment) not tied to a chore submission.
@@ -826,11 +880,32 @@ struct AdHocReward: Identifiable, Equatable, Codable, Sendable {
     var isReversed: Bool { reversedAt != nil }
 }
 
+/// Money an admin confirms they've sent for a week that's still open.
+struct EarlyPayment: Equatable, Sendable {
+    let id: String
+    let uid: String
+    let week: String
+    let amountMinor: Int
+    /// What the admin saw as already paid. If that has changed since, this could be the same payment recorded twice.
+    let alreadyPaidMinor: Int
+    /// What the admin saw as left to pay.
+    let leftMinor: Int
+    let method: PayoutMethodKind?
+
+    /// The admin was told this is more than what's left, and confirmed the money was already sent.
+    var confirmsOverpaying: Bool { amountMinor > leftMinor }
+}
+
 struct RewardWeek: Identifiable, Equatable, Codable, Sendable {
     let id: String
     let uid: String
     let week: String
+    /// What's left to pay, or what was locked or paid at the end of the week.
     let approvedMinor: Int
+    /// Chores and bonuses minus deductions, before any payment.
+    let earnedMinor: Int
+    /// Paid while the week was still open.
+    let earlyPaidMinor: Int
     let adHocMinor: Int
     let bonusMinor: Int
     let deductedMinor: Int
@@ -845,12 +920,18 @@ struct RewardWeek: Identifiable, Equatable, Codable, Sendable {
     let hasBalanceMismatch: Bool
 
     var totalDeductedMinor: Int { deductedMinor + negativeAdHocMinor }
+    /// Paid early but no longer earned, e.g. after a later deduction. It isn't carried into another week.
+    var overpaidMinor: Int { max(0, earlyPaidMinor - earnedMinor) }
+    /// Everything was paid during the week, so there's nothing left to send before closing it.
+    var isSettledEarly: Bool { payoutId == nil && earlyPaidMinor > 0 && approvedMinor == 0 && pendingCount == 0 }
 
     init(
         id: String? = nil,
         uid: String,
         week: String,
         approvedMinor: Int,
+        earnedMinor: Int? = nil,
+        earlyPaidMinor: Int = 0,
         adHocMinor: Int = 0,
         bonusMinor: Int = 0,
         deductedMinor: Int = 0,
@@ -868,6 +949,8 @@ struct RewardWeek: Identifiable, Equatable, Codable, Sendable {
         self.uid = uid
         self.week = week
         self.approvedMinor = approvedMinor
+        self.earnedMinor = earnedMinor ?? approvedMinor + earlyPaidMinor
+        self.earlyPaidMinor = earlyPaidMinor
         self.adHocMinor = adHocMinor
         self.bonusMinor = bonusMinor
         self.deductedMinor = deductedMinor
@@ -888,6 +971,8 @@ struct RewardWeek: Identifiable, Equatable, Codable, Sendable {
         uid = try c.decode(String.self, forKey: .uid)
         week = try c.decode(String.self, forKey: .week)
         approvedMinor = try c.decode(Int.self, forKey: .approvedMinor)
+        earnedMinor = try c.decodeIfPresent(Int.self, forKey: .earnedMinor) ?? approvedMinor
+        earlyPaidMinor = try c.decodeIfPresent(Int.self, forKey: .earlyPaidMinor) ?? 0
         adHocMinor = try c.decodeIfPresent(Int.self, forKey: .adHocMinor) ?? 0
         bonusMinor = try c.decodeIfPresent(Int.self, forKey: .bonusMinor) ?? max(0, adHocMinor)
         deductedMinor = try c.decodeIfPresent(Int.self, forKey: .deductedMinor) ?? 0
@@ -920,6 +1005,7 @@ enum RewardLedger {
             var bonus = 0
             var negativeAdHoc = 0
             var deducted = 0
+            var earlyPaid = 0
             var pending = 0
             var pendingCount = 0
             var hasActivity = false
@@ -958,7 +1044,11 @@ enum RewardLedger {
             let key = Key(uid: deduction.uid, week: deduction.week)
             var totals = grouped[key] ?? Bucket()
             totals.hasActivity = true
-            totals.deducted += deduction.amountMinor
+            if deduction.isPayment {
+                totals.earlyPaid += deduction.amountMinor
+            } else {
+                totals.deducted += deduction.amountMinor
+            }
             grouped[key] = totals
         }
         var payoutByKey: [Key: RewardPayout] = [:]
@@ -971,7 +1061,8 @@ enum RewardLedger {
         }
         return grouped.map { key, totals in
             let payout = payoutByKey[key]
-            let netApproved = max(0, totals.approved + totals.adHoc - totals.deducted)
+            let earned = max(0, totals.approved + totals.adHoc - totals.deducted)
+            let netApproved = max(0, earned - totals.earlyPaid)
             let approved: Int
             let mismatch: Bool
             if let paidMinor = payout?.paidMinor {
@@ -989,6 +1080,8 @@ enum RewardLedger {
                 uid: key.uid,
                 week: key.week,
                 approvedMinor: approved,
+                earnedMinor: earned,
+                earlyPaidMinor: totals.earlyPaid,
                 adHocMinor: totals.adHoc,
                 bonusMinor: totals.bonus,
                 deductedMinor: totals.deducted,
@@ -1010,13 +1103,23 @@ enum RewardLedger {
 struct RewardSummary: Equatable, Sendable {
     var readyToPayMinor = 0
     var awaitingReviewClosedMinor = 0
+    /// Left to pay for the current week.
     var thisWeekMinor = 0
+    var thisWeekEarnedMinor = 0
+    var thisWeekPaidMinor = 0
     var paidMinor = 0
+    private var overpaidMinor = 0
     var owedMinor: Int { readyToPayMinor + awaitingReviewClosedMinor + thisWeekMinor }
-    var totalMinor: Int { owedMinor + paidMinor }
+    var totalMinor: Int { owedMinor + paidMinor - overpaidMinor }
 
     init(weeks: [RewardWeek], currentWeek: String? = nil) {
         for week in weeks {
+            paidMinor += week.earlyPaidMinor
+            overpaidMinor += week.overpaidMinor
+            if let currentWeek, week.week >= currentWeek {
+                thisWeekEarnedMinor += week.earnedMinor
+                thisWeekPaidMinor += week.earlyPaidMinor
+            }
             if week.paidAt != nil {
                 paidMinor += week.paidMinor ?? week.approvedMinor
             } else if let currentWeek, week.week >= currentWeek {
@@ -1159,6 +1262,27 @@ enum DomainValidation {
         let completedAt = min(latestAfter, now)
         try validateLateness(of: completedAt, submittedAt: now, household: household)
         return (earliestBefore, latestAfter, completedAt, household.week(containing: completedAt))
+    }
+
+    /// A mid-week payment never closes the week, so it can only cover what's been earned so far. The week may have ended
+    /// minutes ago: the money could already be sent, so refusing to record it would lose track of a real payment.
+    static func validateEarlyPayment(_ payment: EarlyPayment, target: RewardWeek?, household: Household) throws {
+        guard target?.payoutId == nil else {
+            throw AppError.validation("This week is already locked or paid. Check it under Previous weeks in Rewards.")
+        }
+        let alreadyPaid = target?.earlyPaidMinor ?? 0
+        guard payment.alreadyPaidMinor == alreadyPaid else {
+            throw AppError.validation("This week’s payments just changed: \(household.money(alreadyPaid)) is now recorded as paid. Check that it doesn’t include this one before you record it.")
+        }
+        guard (1...maxChoreMinor).contains(payment.amountMinor) else {
+            throw AppError.validation("Enter an amount greater than zero.")
+        }
+        let left = target?.approvedMinor ?? 0
+        guard payment.amountMinor <= left || payment.confirmsOverpaying else {
+            throw AppError.validation(left > 0
+                ? "Only \(household.money(left)) is left to pay for this week now."
+                : "Nothing is left to pay for this week right now.")
+        }
     }
 
     static func validateLateness(of completedAt: Date, submittedAt: Date, household: Household) throws {

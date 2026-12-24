@@ -321,6 +321,7 @@ struct RewardHeroCard: View {
     let pendingText: String
     var adHocText: String? = nil
     var deductedText: String? = nil
+    var paidText: String? = nil
     let approvedCount: Int
     let pendingCount: Int
 
@@ -369,6 +370,11 @@ struct RewardHeroCard: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.white.opacity(0.9))
                         .lineLimit(2)
+                    if let paidText {
+                        Text("Already paid \(paidText)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                    }
                 }
                 Spacer(minLength: 0)
             }

@@ -258,12 +258,21 @@ enum HouseholdChangeDetector {
 
             for deduction in current.deductions where deduction.createdByUid != me && prevDeductions[deduction.id] == nil {
                 let actor = !deduction.createdByUid.isEmpty ? nameByID[deduction.createdByUid] : nil
-                let title = actor.map { "\($0) recorded a deduction for \(memberName(deduction.uid))" }
-                    ?? "Deduction recorded for \(memberName(deduction.uid))"
+                let amount = household.money(deduction.amountMinor)
+                let title: String
+                if deduction.isPayment {
+                    title = actor.map { "\($0) paid \(memberName(deduction.uid)) \(amount)" }
+                        ?? "\(memberName(deduction.uid)) was paid \(amount)"
+                } else {
+                    title = actor.map { "\($0) recorded a deduction for \(memberName(deduction.uid))" }
+                        ?? "Deduction recorded for \(memberName(deduction.uid))"
+                }
                 appendEvent(
                     id: "admin-deduction-new-\(deduction.id)",
                     title: title,
-                    body: "-\(household.money(deduction.amountMinor)) · \(deduction.reason)",
+                    body: deduction.isPayment
+                        ? "\(deduction.reason) · \(household.weekRangeLabel(for: deduction.week)) stays open."
+                        : "-\(amount) · \(deduction.reason)",
                     route: .rewardWeek(memberUID: deduction.uid, weekKey: deduction.week)
                 )
             }
@@ -271,8 +280,10 @@ enum HouseholdChangeDetector {
             for oldDeduction in previous.deductions where currentDeductions[oldDeduction.id] == nil {
                 appendEvent(
                     id: "admin-deduction-removed-\(oldDeduction.id)",
-                    title: "Deduction removed for \(memberName(oldDeduction.uid))",
-                    body: "+\(household.money(oldDeduction.amountMinor)) · \(oldDeduction.reason) was removed.",
+                    title: "\(oldDeduction.isPayment ? "Payment undone" : "Deduction removed") for \(memberName(oldDeduction.uid))",
+                    body: oldDeduction.isPayment
+                        ? "\(household.money(oldDeduction.amountMinor)) no longer counts as paid for \(household.weekRangeLabel(for: oldDeduction.week))."
+                        : "+\(household.money(oldDeduction.amountMinor)) · \(oldDeduction.reason) was removed.",
                     route: .rewardWeek(memberUID: oldDeduction.uid, weekKey: oldDeduction.week)
                 )
             }
@@ -329,10 +340,12 @@ enum HouseholdChangeDetector {
                 let title = actor.map { "\($0) marked \(memberName(payout.uid))’s week paid" }
                     ?? "\(memberName(payout.uid))’s week was marked paid"
                 let methodSuffix = payout.paymentMethod.map { " via \($0.displayName)" } ?? ""
+                // Nothing is left to send when a week was fully paid before it closed.
+                let detail = amount > 0 ? "\(household.money(amount))\(methodSuffix)" : "Everything was paid during the week"
                 appendEvent(
                     id: "admin-paid-\(payout.id)",
                     title: title,
-                    body: "\(household.money(amount))\(methodSuffix) · \(household.weekRangeLabel(for: payout.week)).",
+                    body: "\(detail) · \(household.weekRangeLabel(for: payout.week)).",
                     route: .rewardWeek(memberUID: payout.uid, weekKey: payout.week)
                 )
             }
@@ -392,10 +405,11 @@ enum HouseholdChangeDetector {
                 if prevPayouts[payout.id]?.state != "paid" {
                     let amount = payout.paidMinor ?? payout.lockedMinor ?? 0
                     let methodSuffix = payout.paymentMethod.map { " via \($0.displayName)" } ?? ""
+                    let range = household.weekRangeLabel(for: payout.week)
                     appendEvent(
                         id: "member-paid-\(payout.id)",
-                        title: "Reward paid: \(household.money(amount))",
-                        body: "\(household.weekRangeLabel(for: payout.week)) was marked paid\(methodSuffix).",
+                        title: amount > 0 ? "Reward paid: \(household.money(amount))" : "Week closed: \(range)",
+                        body: amount > 0 ? "\(range) was marked paid\(methodSuffix)." : "You were already paid everything for this week.",
                         route: .rewardWeek(memberUID: me, weekKey: payout.week)
                     )
                 }
@@ -403,10 +417,14 @@ enum HouseholdChangeDetector {
 
             for deduction in current.deductions where deduction.uid == me {
                 if prevDeductions[deduction.id] == nil {
+                    let amount = household.money(deduction.amountMinor)
+                    let range = household.weekRangeLabel(for: deduction.week)
                     appendEvent(
                         id: "member-deduction-new-\(deduction.id)",
-                        title: "Reward deduction: -\(household.money(deduction.amountMinor))",
-                        body: "\(deduction.reason) · \(household.weekRangeLabel(for: deduction.week))",
+                        title: deduction.isPayment ? "Reward paid: \(amount)" : "Reward deduction: -\(amount)",
+                        body: deduction.isPayment
+                            ? "\(deduction.reason). \(range) is still open, so keep earning."
+                            : "\(deduction.reason) · \(range)",
                         route: .rewardWeek(memberUID: me, weekKey: deduction.week)
                     )
                 }
@@ -414,10 +432,14 @@ enum HouseholdChangeDetector {
 
             for oldDeduction in previous.deductions where oldDeduction.uid == me {
                 if currentDeductions[oldDeduction.id] == nil {
+                    let amount = household.money(oldDeduction.amountMinor)
+                    let range = household.weekRangeLabel(for: oldDeduction.week)
                     appendEvent(
                         id: "member-deduction-removed-\(oldDeduction.id)",
-                        title: "Deduction removed: +\(household.money(oldDeduction.amountMinor))",
-                        body: "\(oldDeduction.reason) was removed from \(household.weekRangeLabel(for: oldDeduction.week)).",
+                        title: oldDeduction.isPayment ? "Payment undone: \(amount)" : "Deduction removed: +\(amount)",
+                        body: oldDeduction.isPayment
+                            ? "It no longer counts as paid for \(range)."
+                            : "\(oldDeduction.reason) was removed from \(range).",
                         route: .rewardWeek(memberUID: me, weekKey: oldDeduction.week)
                     )
                 }

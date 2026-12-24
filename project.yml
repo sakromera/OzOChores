@@ -23,7 +23,7 @@ targets:
         INFOPLIST_FILE: App/Info.plist
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: OzOChores
-        INFOPLIST_KEY_NSCameraUsageDescription: Take before and after photos of your chores.
+        INFOPLIST_KEY_NSCameraUsageDescription: Take before and after photos of your chores, and scan InstaPay QR codes.
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: OzOChores uses the local network to connect nearby family iPhones when tapping phones together to join a household.
         INFOPLIST_KEY_NSNearbyInteractionUsageDescription: OzOChores uses Nearby Interaction to detect when two family iPhones are held together to share a household invitation.
         INFOPLIST_KEY_UILaunchScreen_Generation: YES

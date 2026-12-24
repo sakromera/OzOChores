@@ -341,6 +341,35 @@ final class ProofPhotoCache {
     }
 }
 
+private extension HouseholdSnapshot {
+    /// Card numbers are never written to this file, which is included in device backups. They come back with the next sync.
+    var withoutCardNumbers: HouseholdSnapshot {
+        func redacted(_ person: Member) -> Member {
+            guard PayoutInputParser.cardNumber(from: person.payoutDestination) != nil else { return person }
+            return Member(
+                id: person.id,
+                displayName: person.displayName,
+                role: person.role,
+                active: person.active,
+                payoutMethod: person.payoutMethod,
+                payoutLabel: person.payoutConfig?.recipientDetail
+            )
+        }
+        return HouseholdSnapshot(
+            uid: uid,
+            household: household,
+            member: redacted(member),
+            isOwner: isOwner,
+            members: members.map(redacted),
+            chores: chores,
+            submissions: submissions,
+            payouts: payouts,
+            deductions: deductions,
+            adHocRewards: adHocRewards
+        )
+    }
+}
+
 struct CachedHouseholdState: Codable, Sendable {
     let snapshot: HouseholdSnapshot
     let syncedAt: Date
@@ -364,7 +393,7 @@ final class HouseholdCacheStore {
     func save(snapshot: HouseholdSnapshot, syncedAt: Date) {
         do {
             try fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
-            let state = CachedHouseholdState(snapshot: snapshot, syncedAt: syncedAt)
+            let state = CachedHouseholdState(snapshot: snapshot.withoutCardNumbers, syncedAt: syncedAt)
             let data = try JSONEncoder().encode(state)
             try data.write(to: fileURL(uid: snapshot.uid), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         } catch {

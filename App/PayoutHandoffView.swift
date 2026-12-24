@@ -1,5 +1,10 @@
+import AVFoundation
+import ContactsUI
 import MessageUI
+import StoreKit
 import SwiftUI
+import UniformTypeIdentifiers
+import VisionKit
 import UIKit
 
 struct MemberPayoutSetupSheet: View {
@@ -17,6 +22,8 @@ struct MemberPayoutSetupSheet: View {
     @State private var originalSnapshot: MemberPayoutSnapshot
     @State private var showOtherMethods: Bool
     @State private var pasteFeedback: String?
+    @State private var contactPicker = ContactPicker()
+    @State private var qrScanner = QRScanner()
     @State private var pendingConflictAction: PendingPayoutConflictAction?
     @State private var operation = OperationStatus()
 
@@ -110,6 +117,30 @@ struct MemberPayoutSetupSheet: View {
                             .keyboardType(keyboardType(for: selectedMethod))
                     }
 
+                    if selectedMethod == .instapay, DataScannerViewController.isSupported {
+                        Button {
+                            Task {
+                                if await AVCaptureDevice.requestAccess(for: .video) {
+                                    qrScanner.scan(title: "Scan InstaPay QR", onScan: fillFromScan)
+                                } else {
+                                    pasteFeedback = "Allow camera access in Settings to scan a QR code."
+                                }
+                            }
+                        } label: {
+                            Label("Scan InstaPay QR", systemImage: "qrcode.viewfinder")
+                                .font(.subheadline)
+                        }
+                    }
+
+                    if selectedMethod.fillsFromContacts {
+                        Button {
+                            contactPicker.pick(allowingEmail: selectedMethod == .appleCash, onPick: fillFromContact)
+                        } label: {
+                            Label("Choose from Contacts", systemImage: "person.crop.circle")
+                                .font(.subheadline)
+                        }
+                    }
+
                     if selectedMethod == .instapay || selectedMethod == .telda || selectedMethod == .customLink {
                         Button {
                             if let pasted = UIPasteboard.general.string, !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -127,7 +158,7 @@ struct MemberPayoutSetupSheet: View {
                     if let pasteFeedback {
                         Text(pasteFeedback)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(parsedPreview == nil ? .orange : .secondary)
                     }
 
                     if selectedMethod.supportsCustomLabel {
@@ -198,6 +229,14 @@ struct MemberPayoutSetupSheet: View {
                     .bold()
                     .disabled(operation.busy)
             }
+        }
+        .onChange(of: store.memberRecord(for: targetMember.id)?.payoutDestination) { _, _ in
+            // Card numbers aren't in the offline copy, so the same card can arrive just after this form opens.
+            guard originalSnapshot.method == .instapay, originalSnapshot.destination == nil,
+                  let latest = store.memberRecord(for: targetMember.id),
+                  latest.payoutConfig?.recipientDetail == originalSnapshot.label else { return }
+            originalSnapshot = latest.payoutSnapshot
+            if selectedMethod == .instapay, destinationText.isEmpty { destinationText = latest.payoutDestination ?? "" }
         }
         .alert(
             "Updated on another device",
@@ -278,6 +317,32 @@ struct MemberPayoutSetupSheet: View {
         }
     }
 
+    private func fillFromScan(_ text: String?) {
+        guard let text else {
+            pasteFeedback = "The camera isn’t available right now. Paste the link they share from InstaPay instead."
+            return
+        }
+        // Read the same way Save does, so anything that scans can also be saved.
+        guard let link = (try? PayoutInputParser.parse(method: .instapay, rawDestination: text))?.destination,
+              PayoutInputParser.validatedInstaPayURL(from: link) != nil else {
+            pasteFeedback = "That isn’t someone’s InstaPay QR code. Try the one in their InstaPay app."
+            return
+        }
+        destinationText = link
+        pasteFeedback = "Scanned. Check the name below, then save."
+    }
+
+    private func fillFromContact(_ value: String, contactName: String?) {
+        do {
+            let parsed = try PayoutInputParser.parse(method: selectedMethod, rawDestination: value)
+            destinationText = parsed.destination ?? value
+            pasteFeedback = "Filled in from \(contactName ?? "Contacts")"
+        } catch {
+            destinationText = value
+            pasteFeedback = error.localizedDescription
+        }
+    }
+
     private func keyboardType(for method: PayoutMethodKind) -> UIKeyboardType {
         switch method {
         case .mobileWallet: .phonePad
@@ -291,7 +356,11 @@ struct MemberPayoutSetupSheet: View {
         case .instapay:
             if let dest = preview.destination,
                let (_, ipa) = PayoutInputParser.validatedInstaPayURL(from: dest) {
-                return "Verified InstaPay Share Link · \(ipa)"
+                return "Verified InstaPay link · \(ipa)"
+            }
+            if PayoutInputParser.cardNumber(from: preview.destination) != nil
+                || PayoutInputParser.egyptianMobile(from: preview.destination) != nil {
+                return "InstaPay · \(config.recipientDetail ?? "")"
             }
             return "InstaPay address · \(preview.destination ?? "")"
         case .telda:
@@ -367,6 +436,7 @@ struct PayoutHandoffSheet: View {
     @EnvironmentObject private var themeManager: ThemeManager
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
 
     let household: Household
     let initialWeek: RewardWeek
@@ -375,12 +445,21 @@ struct PayoutHandoffSheet: View {
     @State private var selectedRecordMethod: PayoutMethodKind?
     @State private var hasManualRecordMethodSelection = false
     @State private var acknowledgedAmountMinor: Int
+    /// Fixed when the sheet opens, so a payment made just before the week ended is still recorded as what it was.
+    @State private var isEarlyPayment: Bool
+    @State private var earlyAmountText: String
+    @FocusState private var amountFocused: Bool
+    @State private var paymentID = UUID().uuidString
+    @State private var isFinished = false
     @State private var launchedTransfer: LaunchedTransferSnapshot?
     @State private var copiedNotice: String?
     @State private var showingSetupSheet = false
     @State private var showingMessageCompose = false
     @State private var showingMessagesUnavailable = false
+    @State private var showingAppCard = false
     @State private var confirmingMarkPaid = false
+    /// Frozen when the confirmation opens. If the week changes while it's open, saving is refused and the admin checks again.
+    @State private var paymentToConfirm: EarlyPayment?
     @State private var confirmingLock = false
     @State private var operation = OperationStatus()
 
@@ -395,7 +474,11 @@ struct PayoutHandoffSheet: View {
         self.initialWeek = week
         self.memberID = week.uid
         _acknowledgedAmountMinor = State(initialValue: week.approvedMinor)
-        if let method = member?.payoutMethod, method.supportsCurrency(household.currency) {
+        _isEarlyPayment = State(initialValue: week.week >= household.week(containing: Date()))
+        _earlyAmountText = State(initialValue: (Decimal(week.approvedMinor) / household.scale)
+            .formatted(.number.grouping(.never)))
+        if FeatureFlags.payoutMethodsEnabled,
+           let method = member?.payoutMethod, method.supportsCurrency(household.currency) {
             _selectedRecordMethod = State(initialValue: method)
         } else {
             _selectedRecordMethod = State(initialValue: nil)
@@ -422,7 +505,8 @@ struct PayoutHandoffSheet: View {
     }
 
     private var activeConfig: MemberPayoutConfig {
-        currentMember?.payoutConfig ?? MemberPayoutConfig(method: .cash, destination: nil, label: nil)
+        (FeatureFlags.payoutMethodsEnabled ? currentMember?.payoutConfig : nil)
+            ?? MemberPayoutConfig(method: .cash, destination: nil, label: nil)
     }
 
     private var eligibilityError: String? {
@@ -433,6 +517,12 @@ struct PayoutHandoffSheet: View {
             return "This reward week is no longer available. Close and refresh Rewards."
         }
         if week.paidAt != nil { return nil }
+        if isEarlyPayment {
+            if week.payoutId != nil {
+                return "This week is now locked for payment. Finish it under Previous weeks in Rewards."
+            }
+            return week.approvedMinor > 0 || launchedTransfer != nil ? nil : "Nothing is left to pay for this week right now."
+        }
         if week.pendingCount > 0 {
             return "Resolve \(week.pendingCount) pending chore submission\(week.pendingCount == 1 ? "" : "s") before sending payment."
         }
@@ -445,10 +535,31 @@ struct PayoutHandoffSheet: View {
         return nil
     }
 
+    /// The amount to send and record, or nil while it can't be paid.
+    private var payableMinor: Int? {
+        guard eligibilityError == nil, let week = liveWeek, week.paidAt == nil else { return nil }
+        guard isEarlyPayment else {
+            return week.approvedMinor == acknowledgedAmountMinor ? acknowledgedAmountMinor : nil
+        }
+        // Once a transfer has started, its amount can still be recorded if a deduction or another payment lowered the balance.
+        guard let typed = try? household.minorUnits(earlyAmountText),
+              typed <= week.approvedMinor || typed == launchedTransfer?.amountMinor else { return nil }
+        return typed
+    }
+
+    /// This form's payment, if it turns up in the week while the form is still open. That only happens when the reply to
+    /// saving it was lost. Another payment then needs a new form, or it would be mistaken for this one.
+    private var savedEarlier: RewardDeduction? {
+        isFinished || operation.busy ? nil : store.deductions.first { $0.id == paymentID }
+    }
+
     var body: some View {
         let week = liveWeek
         let config = activeConfig
-        let displayAmountMinor = week?.approvedMinor ?? acknowledgedAmountMinor
+        let payable = payableMinor
+        let displayAmountMinor = payable ?? week?.approvedMinor ?? acknowledgedAmountMinor
+        let overBalance = max(0, (payable ?? 0) - (week?.approvedMinor ?? 0))
+        let canSend = payable != nil && overBalance == 0
         let plan = PayoutActionBuilder.launchPlan(
             config: config,
             amountMinor: displayAmountMinor,
@@ -456,20 +567,47 @@ struct PayoutHandoffSheet: View {
             weekKey: initialWeek.week,
             memberName: memberName
         )
-        let amountDrifted = week.map { $0.approvedMinor != acknowledgedAmountMinor } ?? false
+        let amountDrifted = !isEarlyPayment && (week.map { $0.approvedMinor != acknowledgedAmountMinor } ?? false)
         let destinationDrifted = launchedTransfer.map {
             $0.method != config.method || $0.destination != config.destination
         } ?? false
-        let canExecuteActions = eligibilityError == nil && week?.paidAt == nil
 
         Form {
             Section("Payment summary") {
                 LabeledContent("Member", value: memberName)
                 LabeledContent("Week", value: household.weekRangeLabel(for: initialWeek.week))
-                LabeledContent("Amount") {
-                    Text(household.money(displayAmountMinor))
-                        .font(.headline.bold())
-                        .monospacedDigit()
+                if let week, week.earlyPaidMinor > 0 {
+                    LabeledContent("Already paid", value: household.money(week.earlyPaidMinor))
+                }
+                if isEarlyPayment {
+                    LabeledContent("Left to pay", value: household.money(week?.approvedMinor ?? 0))
+                    LabeledContent("Pay now (\(household.currency))") {
+                        TextField("Amount", text: $earlyAmountText)
+                            .keyboardType(.decimalPad)
+                            .multilineTextAlignment(.trailing)
+                            .font(.headline.bold())
+                            .monospacedDigit()
+                            .focused($amountFocused)
+                            .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidBeginEditingNotification)) { note in
+                                // Typing replaces the suggested amount instead of adding digits to it. UIKit places the
+                                // cursor after this notification, so the selection waits for the next run loop.
+                                Task { @MainActor in
+                                    guard amountFocused, let field = note.object as? UITextField else { return }
+                                    field.selectedTextRange = field.textRange(from: field.beginningOfDocument, to: field.endOfDocument)
+                                }
+                            }
+                    }
+                    if eligibilityError == nil, payable == nil, let week, week.paidAt == nil {
+                        Text("Enter an amount up to \(household.money(week.approvedMinor)).")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                } else {
+                    LabeledContent("Amount") {
+                        Text(household.money(displayAmountMinor))
+                            .font(.headline.bold())
+                            .monospacedDigit()
+                    }
                 }
                 LabeledContent("Status") {
                     if let week {
@@ -477,6 +615,8 @@ struct PayoutHandoffSheet: View {
                             Text("Paid").foregroundStyle(.green).bold()
                         } else if week.payoutId != nil {
                             Text("Locked").foregroundStyle(.blue).bold()
+                        } else if isEarlyPayment {
+                            Text("Week still open").foregroundStyle(.secondary)
                         } else {
                             Text("Ready to pay").foregroundStyle(Color.accentColor).bold()
                         }
@@ -500,7 +640,7 @@ struct PayoutHandoffSheet: View {
                             .foregroundStyle(.tint)
                     }
                     Spacer()
-                    if isCurrentUserAdmin && currentMember != nil {
+                    if FeatureFlags.payoutMethodsEnabled && isCurrentUserAdmin && currentMember != nil {
                         Button("Edit") {
                             showingSetupSheet = true
                         }
@@ -573,9 +713,9 @@ struct PayoutHandoffSheet: View {
 
                     if plan.blockingWarning == nil,
                        let primaryTitle = plan.primaryActionTitle,
-                       plan.usesMessagesCompose || plan.launchURL != nil {
+                       plan.usesMessagesCompose || plan.launchURL != nil || plan.appStoreID != nil {
                         Button {
-                            triggerPrimaryAction(plan: plan, week: week, config: config)
+                            triggerPrimaryAction(plan: plan, config: config)
                         } label: {
                             HStack {
                                 Image(systemName: config.method.systemImage)
@@ -586,7 +726,7 @@ struct PayoutHandoffSheet: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
-                        .disabled(!canExecuteActions || amountDrifted)
+                        .disabled(!canSend)
                         .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
 
                         if let origin = plan.verifiedOrigin, config.method == .customLink {
@@ -602,17 +742,17 @@ struct PayoutHandoffSheet: View {
                                 Text(item.title)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
-                                Text(item.value)
-                                    .font(.body.monospaced())
-                                    .textSelection(.enabled)
+                                let value = Text(item.displayValue ?? item.value).font(.body.monospaced())
+                                // A card number is copied with its button, which keeps it off other devices.
+                                if item.displayValue == nil { value.textSelection(.enabled) } else { value }
                             }
                             Spacer(minLength: 8)
                             Button("Copy") {
-                                copyToClipboard(item.value, label: item.title, week: week, config: config)
+                                copyToClipboard(item.value, label: item.title, config: config)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                            .disabled(!canExecuteActions || amountDrifted)
+                            .disabled(!canSend)
                         }
                     }
 
@@ -632,32 +772,52 @@ struct PayoutHandoffSheet: View {
                 }
 
                 Section {
-                    Picker("Paid via", selection: Binding(
-                        get: { selectedRecordMethod },
-                        set: { newValue in
-                            selectedRecordMethod = newValue
-                            hasManualRecordMethodSelection = true
-                        }
-                    )) {
-                        Text("Not specified").tag(PayoutMethodKind?.none)
-                        ForEach(PayoutMethodKind.ordered(for: household.currency)) { method in
-                            Label(method.displayName, systemImage: method.systemImage)
-                                .tag(Optional(method))
+                    if FeatureFlags.payoutMethodsEnabled {
+                        Picker("Paid via", selection: Binding(
+                            get: { selectedRecordMethod },
+                            set: { newValue in
+                                selectedRecordMethod = newValue
+                                hasManualRecordMethodSelection = true
+                            }
+                        )) {
+                            Text("Not specified").tag(PayoutMethodKind?.none)
+                            ForEach(PayoutMethodKind.ordered(for: household.currency)) { method in
+                                Label(method.displayName, systemImage: method.systemImage)
+                                    .tag(Optional(method))
+                            }
                         }
                     }
 
+                    if overBalance > 0 {
+                        Text("The week changed after you started, so this is now \(household.money(overBalance)) more than what’s left. Record it only if you already sent it. Otherwise, lower the amount.")
+                            .font(.subheadline)
+                            .foregroundStyle(.orange)
+                    }
+
                     Button {
-                        confirmingMarkPaid = true
+                        if isEarlyPayment, let payable {
+                            paymentToConfirm = EarlyPayment(
+                                id: paymentID,
+                                uid: week.uid,
+                                week: week.week,
+                                amountMinor: payable,
+                                alreadyPaidMinor: week.earlyPaidMinor,
+                                leftMinor: week.approvedMinor,
+                                method: selectedRecordMethod
+                            )
+                        } else {
+                            confirmingMarkPaid = true
+                        }
                     } label: {
-                        Text("Mark week as paid")
+                        Text(isEarlyPayment ? "Record payment" : "Mark week as paid")
                             .fontWeight(.semibold)
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.green)
-                    .disabled(operation.busy || !canExecuteActions || amountDrifted)
+                    .disabled(operation.busy || payable == nil)
 
-                    if week.payoutId == nil {
+                    if !isEarlyPayment && week.payoutId == nil {
                         Button {
                             confirmingLock = true
                         } label: {
@@ -665,20 +825,24 @@ struct PayoutHandoffSheet: View {
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
-                        .disabled(operation.busy || !canExecuteActions || amountDrifted)
+                        .disabled(operation.busy || payable == nil)
                     }
 
                     OperationFeedback(status: operation)
                 } header: {
                     Text("Step 2 · Confirm in OzOChores")
                 } footer: {
-                    Text("Opening a payment app does not lock this week automatically. Only mark as paid after you’ve sent the money.")
+                    Text(isEarlyPayment
+                        ? "Only record money you’ve already sent. The week stays open, and only what’s left is due at the end. To undo a payment, swipe left on it in the week’s activity."
+                        : "Opening a payment app does not lock this week automatically. Only mark as paid after you’ve sent the money.")
                 }
             }
         }
         .themedListBackground(themeManager.theme)
+        .keyboardDoneToolbar()
         .navigationTitle("Send Reward")
         .navigationBarTitleDisplayMode(.inline)
+        .interactiveDismissDisabled(operation.busy)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("Close") { dismiss() }
@@ -687,7 +851,7 @@ struct PayoutHandoffSheet: View {
         }
         .onChange(of: currentMember?.payoutMethod) { _, newMethod in
             // Never reset the recorded payment method after the admin already launched a transfer or picked a method manually.
-            guard launchedTransfer == nil && !hasManualRecordMethodSelection else { return }
+            guard FeatureFlags.payoutMethodsEnabled, launchedTransfer == nil, !hasManualRecordMethodSelection else { return }
             if let newMethod, newMethod.supportsCurrency(household.currency) {
                 selectedRecordMethod = newMethod
             } else {
@@ -706,6 +870,13 @@ struct PayoutHandoffSheet: View {
                 .environmentObject(store)
             }
         }
+        .appStoreOverlay(isPresented: $showingAppCard) {
+            SKOverlay.AppConfiguration(appIdentifier: plan.appStoreID ?? "", position: .bottom)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // The payment app is open now, so the card shouldn't cover Step 2 on the way back.
+            if phase == .background { showingAppCard = false }
+        }
         .sheet(isPresented: $showingMessageCompose) {
             MessageComposeSheet(
                 recipient: plan.messageRecipient,
@@ -717,15 +888,27 @@ struct PayoutHandoffSheet: View {
         .alert("Messages unavailable", isPresented: $showingMessagesUnavailable) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text("This device can’t open the Messages compose sheet right now. The amount \(plan.clipboardAmount) has been copied — open Messages or Wallet → Apple Cash to send, then mark this week as paid.")
+            Text("This device can’t open the Messages compose sheet right now. The amount \(plan.clipboardAmount) has been copied — open Messages or Wallet → Apple Cash to send, then come back here to confirm it.")
+        }
+        .alert(
+            "Record payment",
+            isPresented: Binding(get: { paymentToConfirm != nil }, set: { if !$0 { paymentToConfirm = nil } }),
+            presenting: paymentToConfirm
+        ) { payment in
+            Button("Record payment") { record(payment) }
+            Button("Go back", role: .cancel) {}
+        } message: { payment in
+            let method = payment.method.map { " via \($0.displayName)" } ?? ""
+            let paid = payment.alreadyPaidMinor > 0 ? ", on top of the \(household.money(payment.alreadyPaidMinor)) already paid" : ""
+            let left = payment.leftMinor - payment.amountMinor
+            let outcome = left < 0
+                ? "That’s \(household.money(-left)) more than what’s left now. The week stays open."
+                : "The week stays open\(left > 0 ? ", with \(household.money(left)) left to pay so far" : "")."
+            Text("Confirm you sent \(household.money(payment.amountMinor)) to \(memberName)\(method)\(paid). \(outcome)")
         }
         .alert("Mark week as paid", isPresented: $confirmingMarkPaid) {
             Button("Mark as paid") {
-                guard let week = liveWeek,
-                      eligibilityError == nil,
-                      week.approvedMinor == acknowledgedAmountMinor else {
-                    return
-                }
+                guard let week = liveWeek, payableMinor != nil else { return }
                 operation.run {
                     if let payoutId = week.payoutId {
                         try await store.pay(
@@ -751,13 +934,29 @@ struct PayoutHandoffSheet: View {
             let methodText = selectedRecordMethod.map { " via \($0.displayName)" } ?? ""
             Text("Confirm you sent \(household.money(acknowledgedAmountMinor)) to \(memberName)\(methodText). This locks and marks the week as paid permanently.")
         }
+        .alert(
+            "Payment already saved",
+            isPresented: Binding(get: { savedEarlier != nil }, set: { _ in }),
+            presenting: savedEarlier
+        ) { _ in
+            Button("OK") {
+                isFinished = true
+                dismiss()
+            }
+        } message: { saved in
+            Text("Your earlier payment of \(household.money(saved.amountMinor)) to \(memberName) was saved. Nothing else was recorded. To record another payment, start again from Rewards.")
+        }
+        .alert(
+            "Payment error",
+            isPresented: Binding(get: { operation.error != nil }, set: { if !$0 { operation.error = nil } })
+        ) {
+            Button("OK", role: .cancel) { operation.error = nil }
+        } message: {
+            Text(operation.error ?? "")
+        }
         .alert("Lock week for payment", isPresented: $confirmingLock) {
             Button("Lock balance") {
-                guard let week = liveWeek,
-                      eligibilityError == nil,
-                      week.approvedMinor == acknowledgedAmountMinor else {
-                    return
-                }
+                guard let week = liveWeek, payableMinor != nil else { return }
                 operation.run {
                     try await store.preparePayout(
                         uid: week.uid,
@@ -772,24 +971,18 @@ struct PayoutHandoffSheet: View {
         }
     }
 
-    private func triggerPrimaryAction(plan: PayoutLaunchPlan, week: RewardWeek, config: MemberPayoutConfig) {
-        guard eligibilityError == nil,
-              plan.blockingWarning == nil,
-              week.approvedMinor == acknowledgedAmountMinor else {
-            return
-        }
-        launchedTransfer = LaunchedTransferSnapshot(
-            amountMinor: week.approvedMinor,
-            method: config.method,
-            destination: config.destination
-        )
-        if !hasManualRecordMethodSelection && config.method.supportsCurrency(household.currency) {
-            selectedRecordMethod = config.method
-        }
-        if plan.autoCopyAmountOnLaunch {
+    private func triggerPrimaryAction(plan: PayoutLaunchPlan, config: MemberPayoutConfig) {
+        guard plan.blockingWarning == nil, let payable = payableMinor else { return }
+        markTransferStarted(amountMinor: payable, config: config)
+        useMethodForRecord(config.method)
+        if let recipient = plan.recipientToCopyOnLaunch {
+            copyRawToClipboard(recipient, label: plan.copyItems.first { $0.value == recipient }?.title ?? "recipient")
+        } else if plan.autoCopyAmountOnLaunch {
             copyRawToClipboard(plan.clipboardAmount, label: "amount \(plan.clipboardAmount)")
         }
-        if plan.usesMessagesCompose {
+        if plan.appStoreID != nil {
+            showingAppCard = true
+        } else if plan.usesMessagesCompose {
             if MFMessageComposeViewController.canSendText() {
                 showingMessageCompose = true
             } else {
@@ -801,21 +994,53 @@ struct PayoutHandoffSheet: View {
         }
     }
 
-    private func copyToClipboard(_ value: String, label: String, week: RewardWeek, config: MemberPayoutConfig) {
-        guard eligibilityError == nil, week.approvedMinor == acknowledgedAmountMinor else { return }
-        launchedTransfer = LaunchedTransferSnapshot(
-            amountMinor: week.approvedMinor,
-            method: config.method,
-            destination: config.destination
-        )
-        if !hasManualRecordMethodSelection && config.method.supportsCurrency(household.currency) {
-            selectedRecordMethod = config.method
-        }
+    private func copyToClipboard(_ value: String, label: String, config: MemberPayoutConfig) {
+        guard let payable = payableMinor else { return }
+        markTransferStarted(amountMinor: payable, config: config)
+        useMethodForRecord(config.method)
         copyRawToClipboard(value, label: label)
     }
 
+    private func record(_ payment: EarlyPayment) {
+        markTransferStarted(amountMinor: payment.amountMinor, config: activeConfig)
+        operation.run {
+            do {
+                try await store.recordEarlyPayment(payment)
+            } catch {
+                // The payment may have been saved even though the reply was lost, so look before asking to try again.
+                await store.refresh()
+                guard let saved = store.deductions.first(where: { $0.id == payment.id }) else { throw error }
+                // An earlier attempt was saved with another amount, which the "already saved" alert explains.
+                guard saved.amountMinor == payment.amountMinor else { return }
+            }
+            isFinished = true
+            dismiss()
+        }
+    }
+
+    private func markTransferStarted(amountMinor: Int, config: MemberPayoutConfig) {
+        launchedTransfer = LaunchedTransferSnapshot(
+            amountMinor: amountMinor,
+            method: config.method,
+            destination: config.destination
+        )
+    }
+
+    private func useMethodForRecord(_ method: PayoutMethodKind) {
+        guard !hasManualRecordMethodSelection, method.supportsCurrency(household.currency) else { return }
+        selectedRecordMethod = method
+    }
+
     private func copyRawToClipboard(_ value: String, label: String) {
-        UIPasteboard.general.string = value
+        if PayoutInputParser.cardNumber(from: value) != nil {
+            // Card numbers stay off the admin's other devices and don't linger once they've been pasted.
+            UIPasteboard.general.setItems(
+                [[UTType.utf8PlainText.identifier: value]],
+                options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)]
+            )
+        } else {
+            UIPasteboard.general.string = value
+        }
         let notice = "Copied \(label) to clipboard"
         copiedNotice = notice
         Task { @MainActor in
@@ -884,6 +1109,9 @@ struct ConfirmMarkPaidSheet: View {
             Section("Payment details") {
                 LabeledContent("Member", value: name)
                 LabeledContent("Week", value: household.weekRangeLabel(for: initialWeek.week))
+                if let week, week.earlyPaidMinor > 0 {
+                    LabeledContent("Already paid", value: household.money(week.earlyPaidMinor))
+                }
                 LabeledContent("Amount") {
                     Text(household.money(week?.approvedMinor ?? acknowledgedAmountMinor))
                         .font(.headline.bold())
@@ -973,12 +1201,117 @@ struct ConfirmMarkPaidSheet: View {
         .themedListBackground(themeManager.theme)
         .navigationTitle("Mark as Paid")
         .navigationBarTitleDisplayMode(.inline)
+        .interactiveDismissDisabled(operation.busy)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("Cancel") { dismiss() }
                     .disabled(operation.busy)
             }
         }
+    }
+}
+
+@MainActor
+private func topViewController() -> UIViewController? {
+    var top = UIApplication.shared.connectedScenes
+        .compactMap { ($0 as? UIWindowScene)?.keyWindow?.rootViewController }.first
+    while let presented = top?.presentedViewController { top = presented }
+    return top
+}
+
+/// Apple's live code scanner, which reads a QR code from the camera without taking a photo.
+@MainActor
+private final class QRScanner: NSObject, DataScannerViewControllerDelegate {
+    private var onScan: ((String?) -> Void)?
+
+    /// Calls back with the code's text, or nil if the camera can't scan. Canceling doesn't call back.
+    func scan(title: String, onScan: @escaping (String?) -> Void) {
+        guard DataScannerViewController.isAvailable, let top = topViewController() else { return onScan(nil) }
+        self.onScan = onScan
+        let scanner = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])])
+        scanner.delegate = self
+        scanner.title = title
+        scanner.navigationItem.leftBarButtonItem = UIBarButtonItem(
+            systemItem: .cancel,
+            primaryAction: UIAction { [weak self, weak scanner] _ in
+                self?.onScan = nil
+                scanner?.dismiss(animated: true)
+            }
+        )
+        let screen = UINavigationController(rootViewController: scanner)
+        screen.modalPresentationStyle = .fullScreen
+        top.present(screen, animated: true) {
+            do { try scanner.startScanning() } catch { self.finish(scanner, with: nil) }
+        }
+    }
+
+    func dataScanner(_ dataScanner: DataScannerViewController, didAdd addedItems: [RecognizedItem], allItems: [RecognizedItem]) {
+        for case .barcode(let code) in addedItems {
+            guard let text = code.payloadStringValue else { continue }
+            return finish(dataScanner, with: text)
+        }
+    }
+
+    func dataScanner(
+        _ dataScanner: DataScannerViewController,
+        becameUnavailableWithError error: DataScannerViewController.ScanningUnavailable
+    ) {
+        finish(dataScanner, with: nil)
+    }
+
+    private func finish(_ scanner: DataScannerViewController, with text: String?) {
+        guard let onScan else { return }
+        self.onScan = nil
+        scanner.stopScanning()
+        scanner.dismiss(animated: true)
+        onScan(text)
+    }
+}
+
+/// Apple's contact picker. It runs outside the app, so there's no permission prompt and the app only receives what was picked.
+/// It's presented from UIKit because it closes the sheet underneath it when it's used as SwiftUI sheet content.
+@MainActor
+private final class ContactPicker: NSObject, @preconcurrency CNContactPickerDelegate {
+    private var onPick: ((_ value: String, _ contactName: String?) -> Void)?
+
+    func pick(allowingEmail: Bool, onPick: @escaping (_ value: String, _ contactName: String?) -> Void) {
+        guard let top = topViewController() else { return }
+        self.onPick = onPick
+
+        let picker = CNContactPickerViewController()
+        picker.delegate = self
+        picker.displayedPropertyKeys = [CNContactPhoneNumbersKey] + (allowingEmail ? [CNContactEmailAddressesKey] : [])
+        picker.predicateForEnablingContact = NSPredicate(format: allowingEmail
+            ? "phoneNumbers.@count > 0 OR emailAddresses.@count > 0"
+            : "phoneNumbers.@count > 0")
+        // One usable value is picked in a single tap. With more, the contact's card opens to choose one.
+        picker.predicateForSelectionOfContact = NSPredicate(format: allowingEmail
+            ? "(phoneNumbers.@count == 1 AND emailAddresses.@count == 0) OR (phoneNumbers.@count == 0 AND emailAddresses.@count == 1)"
+            : "phoneNumbers.@count == 1")
+        top.present(picker, animated: true)
+    }
+
+    func contactPicker(_ picker: CNContactPickerViewController, didSelect contact: CNContact) {
+        let phone = contact.isKeyAvailable(CNContactPhoneNumbersKey) ? contact.phoneNumbers.first?.value.stringValue : nil
+        let email = contact.isKeyAvailable(CNContactEmailAddressesKey) ? contact.emailAddresses.first?.value as String? : nil
+        finish(phone ?? email, from: contact)
+    }
+
+    func contactPicker(_ picker: CNContactPickerViewController, didSelect contactProperty: CNContactProperty) {
+        finish((contactProperty.value as? CNPhoneNumber)?.stringValue ?? contactProperty.value as? String, from: contactProperty.contact)
+    }
+
+    func contactPickerDidCancel(_ picker: CNContactPickerViewController) {
+        onPick = nil
+    }
+
+    private func finish(_ value: String?, from contact: CNContact) {
+        // The callback holds on to the form, which holds on to this picker.
+        let onPick = onPick
+        self.onPick = nil
+        guard let value else { return }
+        let hasName = contact.areKeysAvailable([CNContactFormatter.descriptorForRequiredKeys(for: .fullName)])
+        onPick?(value, hasName ? CNContactFormatter.string(from: contact, style: .fullName) : nil)
     }
 }
 

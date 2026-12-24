@@ -2,7 +2,7 @@ import Foundation
 
 enum FeatureFlags {
     /// Toggle to expose currency-aware payout method setup and guided payment handoffs in the UI.
-    static let payoutMethodsEnabled = false
+    static let payoutMethodsEnabled = true
 }
 
 enum PayoutMethodKind: String, CaseIterable, Codable, Equatable, Hashable, Sendable, Identifiable {
@@ -77,7 +77,7 @@ enum PayoutMethodKind: String, CaseIterable, Codable, Equatable, Hashable, Senda
     var shortHint: String {
         switch self {
         case .instapay:
-            "Paste your InstaPay Share Link (recommended) or name@instapay address."
+            "Their QR code or Share Link (quickest to pay), mobile number, name@instapay, or card number."
         case .telda:
             "Paste your Telda link, @username, or phone number."
         case .mobileWallet:
@@ -93,13 +93,13 @@ enum PayoutMethodKind: String, CaseIterable, Codable, Equatable, Hashable, Senda
         case .customLink:
             "Any https:// payment link (Revolut, Wise, bank pay link, etc.)."
         case .cash:
-            "Pay in person and mark the week paid in OzOChores."
+            "Pay in person and confirm it in OzOChores."
         }
     }
 
     var destinationFieldTitle: String {
         switch self {
-        case .instapay: "InstaPay Share Link or IPA"
+        case .instapay: "InstaPay details"
         case .telda: "Telda link, @username, or phone"
         case .mobileWallet: "Wallet phone number"
         case .appleCash: "Phone number or Apple Account email"
@@ -113,7 +113,7 @@ enum PayoutMethodKind: String, CaseIterable, Codable, Equatable, Hashable, Senda
 
     var destinationPlaceholder: String {
         switch self {
-        case .instapay: "https://ipn.eg/S/… or name@instapay"
+        case .instapay: "Mobile, card, name@instapay, or Share Link"
         case .telda: "@username, 010…, or https://telda.me/…"
         case .mobileWallet: "010 1234 5678"
         case .appleCash: "+1 555 123 4567 or name@icloud.com"
@@ -127,6 +127,14 @@ enum PayoutMethodKind: String, CaseIterable, Codable, Equatable, Hashable, Senda
 
     var requiresDestination: Bool {
         self != .cash && self != .appleCash
+    }
+
+    /// Whether a contact's phone number (or email, for Apple Cash) can fill in the destination.
+    var fillsFromContacts: Bool {
+        switch self {
+        case .instapay, .telda, .mobileWallet, .appleCash: true
+        case .venmo, .cashApp, .payPal, .customLink, .cash: false
+        }
     }
 
     var supportsCustomLabel: Bool {
@@ -226,6 +234,7 @@ struct MemberPayoutConfig: Equatable, Sendable {
             return nil
         case .instapay:
             if let label, !label.isEmpty { return label }
+            if let card = PayoutInputParser.cardNumber(from: destination) { return "Card ending in \(card.suffix(4))" }
             if let destination, !destination.isEmpty {
                 return PayoutInputParser.validatedInstaPayURL(from: destination) != nil ? "Share Link saved" : destination
             }
@@ -295,6 +304,7 @@ struct ParsedPayoutInput: Equatable, Sendable {
 enum PayoutInputParser {
     private static let allowedHandleChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
     private static let allowedTokenChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+    private static let allowedSignatureChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=%-_")
     private static let allowedVenmoChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
     private static let reservedProfilePaths: Set<String> = [
         "about", "legal", "help", "support", "login", "signin", "signup", "settings",
@@ -323,7 +333,8 @@ enum PayoutInputParser {
             return try parseTelda(trimmedDest)
 
         case .mobileWallet:
-            let phone = try parsePhone(trimmedDest, fieldName: "Mobile wallet phone number")
+            let phone = try egyptianMobile(from: trimmedDest)
+                ?? parsePhone(trimmedDest, fieldName: "Mobile wallet phone number")
             return ParsedPayoutInput(method: .mobileWallet, destination: phone, label: trimmedLabel)
 
         case .appleCash:
@@ -385,25 +396,41 @@ enum PayoutInputParser {
         return comps.url
     }
 
-    /// Validates an official InstaPay share URL (https://ipn.eg/S/<handle>/instapay/<token>).
+    /// Validates an official InstaPay link: a Share Link (https://ipn.eg/S/<handle>/instapay/<token>) or the signed one
+    /// inside an InstaPay QR code (https://ipn.eg/C/Q/<handle>/instapay?ISIGN=<signature>).
     static func validatedInstaPayURL(from raw: String) -> (url: URL, ipa: String)? {
         guard let url = normalizeHTTPSURL(raw, allowedHosts: ["ipn.eg"]),
-              url.query == nil, url.fragment == nil else {
+              url.fragment == nil, !url.path.contains("//") else {
             return nil
         }
         let segments = url.path.split(separator: "/").map(String.init)
-        guard segments.count == 4,
-              !segments.contains("."), !segments.contains(".."),
-              ["S", "R"].contains(segments[0].uppercased()),
-              segments[2].lowercased() == "instapay" else {
+        guard segments.count == 4, !segments.contains("."), !segments.contains("..") else {
             return nil
         }
-        let handle = (segments[1].removingPercentEncoding ?? segments[1]).lowercased()
-        let token = segments[3]
+        let rawHandle: String
+        if ["S", "R"].contains(segments[0].uppercased()), segments[2].lowercased() == "instapay" {
+            guard url.query == nil,
+                  (1...64).contains(segments[3].count),
+                  segments[3].unicodeScalars.allSatisfy({ allowedTokenChars.contains($0) }) else {
+                return nil
+            }
+            rawHandle = segments[1]
+        } else if segments[0].uppercased() == "C", segments[1].uppercased() == "Q", segments[3].lowercased() == "instapay" {
+            // InstaPay checks the signature, so it has to be opened exactly as scanned, without Foundation repairing it.
+            guard let query = url.query(percentEncoded: true), query.hasPrefix("ISIGN="),
+                  raw.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?\(query)"),
+                  (7...300).contains(query.count),
+                  query.unicodeScalars.dropFirst(6).allSatisfy({ allowedSignatureChars.contains($0) }) else {
+                return nil
+            }
+            rawHandle = segments[2]
+        } else {
+            return nil
+        }
+        // `path` is already decoded. Decoding again could show a different name than the link opens.
+        let handle = rawHandle.lowercased()
         guard (1...64).contains(handle.count),
-              handle.unicodeScalars.allSatisfy({ allowedHandleChars.contains($0) }),
-              (1...64).contains(token.count),
-              token.unicodeScalars.allSatisfy({ allowedTokenChars.contains($0) }) else {
+              handle.unicodeScalars.allSatisfy({ allowedHandleChars.contains($0) }) else {
             return nil
         }
         return (url, "\(handle)@instapay")
@@ -449,7 +476,16 @@ enum PayoutInputParser {
 
     private static func parseInstaPay(_ input: String) throws -> ParsedPayoutInput {
         guard !input.isEmpty, input.count <= 500 else {
-            throw AppError.validation("Paste your InstaPay Share Link (https://ipn.eg/S/…) or InstaPay address (name@instapay).")
+            throw AppError.validation("Enter an InstaPay mobile number, 16-digit card number, address (name@instapay), or Share Link (https://ipn.eg/S/…).")
+        }
+
+        if let number = numberDigits(in: input) {
+            guard let destination = egyptianMobile(from: input) ?? cardNumber(from: input) else {
+                throw AppError.validation(number.digits.count > 14
+                    ? "Check the card number. It should be the 16 digits on the front of the card."
+                    : "Enter an Egyptian mobile number, like 010 1234 5678, or a 16-digit card number.")
+            }
+            return ParsedPayoutInput(method: .instapay, destination: destination, label: nil)
         }
 
         if let rawURLToken = extractFirstURLToken(from: input, bareHostPrefix: "ipn.eg/") {
@@ -457,7 +493,7 @@ enum PayoutInputParser {
                 ? rawURLToken
                 : "https://\(rawURLToken)"
             guard let (url, canonicalIPA) = validatedInstaPayURL(from: normalizedCandidate) else {
-                throw AppError.validation("InstaPay links must be official https://ipn.eg/S/<name>/instapay/<token> links copied from InstaPay.")
+                throw AppError.validation("This isn’t an InstaPay link to a person. Use the link InstaPay shares, or the one in its QR code.")
             }
             // Reject pasted text if an explicit @instapay address conflicts with the link's own recipient handle.
             let textIPAs = extractAllInstaPayIPAs(from: input)
@@ -472,7 +508,7 @@ enum PayoutInputParser {
         }
 
         if input.lowercased().contains("://") || input.lowercased().hasPrefix("http") {
-            throw AppError.validation("InstaPay links must start with https://ipn.eg/S/.")
+            throw AppError.validation("InstaPay links must start with https://ipn.eg/.")
         }
 
         let tokens = input.split(whereSeparator: \.isWhitespace)
@@ -480,7 +516,50 @@ enum PayoutInputParser {
             return ParsedPayoutInput(method: .instapay, destination: ipa, label: nil)
         }
 
-        throw AppError.validation("Paste your InstaPay Share Link (https://ipn.eg/S/…) or address (name@instapay).")
+        throw AppError.validation("Enter an InstaPay mobile number, 16-digit card number, address (name@instapay), or Share Link (https://ipn.eg/S/…).")
+    }
+
+    /// The 16 digits of a card number typed with or without spaces, or nil if it has a typo (cards carry a check digit).
+    static func cardNumber(from raw: String?) -> String? {
+        guard let raw, let (digits, hasPlus) = numberDigits(in: raw),
+              !hasPlus, digits.count == 16, digits.first != "0" else { return nil }
+        let checksum = digits.reversed().enumerated().reduce(0) { sum, item in
+            let digit = item.element.wholeNumberValue ?? 0
+            guard item.offset % 2 == 1 else { return sum + digit }
+            return sum + (digit > 4 ? digit * 2 - 9 : digit * 2)
+        }
+        return checksum % 10 == 0 ? digits : nil
+    }
+
+    /// An Egyptian mobile number in the 11-digit form used there (01012345678), however it's saved in Contacts:
+    /// +20 10…, 0020 10…, +20 010…, or already local.
+    static func egyptianMobile(from raw: String?) -> String? {
+        guard let raw, var digits = numberDigits(in: raw)?.digits else { return nil }
+        if let countryCode = ["0020", "20"].first(where: digits.hasPrefix) {
+            digits.removeFirst(countryCode.count)
+            if !digits.hasPrefix("0") { digits = "0" + digits }
+        }
+        guard digits.count == 11, ["010", "011", "012", "015"].contains(String(digits.prefix(3))) else { return nil }
+        return digits
+    }
+
+    /// ASCII digits from a typed, pasted, or saved number in any numerals (including Arabic-Indic ٠١٢٣٤٥٦٧٨٩), ignoring
+    /// spaces, dashes, brackets, and the invisible marks Contacts adds. Nil if it holds anything else.
+    private static func numberDigits(in text: String) -> (digits: String, hasPlus: Bool)? {
+        var digits = "", hasPlus = false
+        for scalar in text.unicodeScalars {
+            let traits = scalar.properties
+            if traits.isWhitespace || traits.isDash || traits.generalCategory == .format || "().".unicodeScalars.contains(scalar) {
+                continue
+            }
+            if scalar == "+", digits.isEmpty, !hasPlus {
+                hasPlus = true
+                continue
+            }
+            guard traits.numericType == .decimal, let digit = traits.numericValue, (0...9).contains(digit) else { return nil }
+            digits.append(String(Int(digit)))
+        }
+        return digits.isEmpty ? nil : (digits, hasPlus)
     }
 
     private static func extractAllInstaPayIPAs(from text: String) -> [String] {
@@ -535,32 +614,13 @@ enum PayoutInputParser {
         return ParsedPayoutInput(method: .telda, destination: "@\(bare)", label: nil)
     }
 
-    /// Normalizes ASCII, Arabic-Indic (٠١٢٣٤٥٦٧٨٩), and other Unicode decimal digits to ASCII phone digits.
     private static func parsePhone(_ input: String, fieldName: String) throws -> String {
         let stripped = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !stripped.isEmpty else {
             throw AppError.validation("\(fieldName) is required.")
         }
-        var hasLeadingPlus = false
-        var normalizedDigits = ""
-        let separators: Set<Character> = [" ", "-", "(", ")", ".", "\u{00A0}", "\u{200E}", "\u{200F}"]
-
-        for (idx, char) in stripped.enumerated() {
-            if idx == 0 && char == "+" {
-                hasLeadingPlus = true
-                continue
-            }
-            if separators.contains(char) {
-                continue
-            }
-            guard char.unicodeScalars.count == 1,
-                  let scalar = char.unicodeScalars.first,
-                  scalar.properties.numericType == .decimal,
-                  let digit = char.wholeNumberValue,
-                  (0...9).contains(digit) else {
-                throw AppError.validation("Enter a valid \(fieldName.lowercased()).")
-            }
-            normalizedDigits.append(String(digit))
+        guard let (normalizedDigits, hasLeadingPlus) = numberDigits(in: stripped) else {
+            throw AppError.validation("Enter a valid \(fieldName.lowercased()).")
         }
 
         guard (8...16).contains(normalizedDigits.count) else {
@@ -714,6 +774,8 @@ struct PayoutCopyItem: Identifiable, Equatable, Sendable {
     let id: String
     let title: String
     let value: String
+    /// Shown instead of `value`, e.g. a card number in groups of four.
+    var displayValue: String? = nil
 }
 
 struct PayoutLaunchPlan: Equatable, Sendable {
@@ -731,6 +793,10 @@ struct PayoutLaunchPlan: Equatable, Sendable {
     let guidance: String
     let secondaryTip: String?
     let blockingWarning: String?
+    /// Copied instead of the amount when the payment app can't preselect the person.
+    var recipientToCopyOnLaunch: String? = nil
+    /// Shows Apple's card for this app instead of opening a link. The card's Open button starts the app without one.
+    var appStoreID: String? = nil
 }
 
 enum PayoutActionBuilder {
@@ -789,7 +855,7 @@ enum PayoutActionBuilder {
                 clipboardAmount: copyAmount,
                 copyItems: [],
                 guidance: "\(config.method.displayName) sends \(expectedCurrency) only, while this household tracks rewards in \(household.currency).",
-                secondaryTip: "Edit \(memberName)’s payout method to a \(household.currency)-compatible method, or convert and send manually before marking paid.",
+                secondaryTip: "Edit \(memberName)’s payout method to a \(household.currency)-compatible method, or convert and send manually before confirming.",
                 blockingWarning: "Currency mismatch: \(config.method.displayName) only supports \(expectedCurrency), not \(household.currency)."
             )
         }
@@ -804,6 +870,8 @@ enum PayoutActionBuilder {
                 rawDestination: config.destination,
                 rawLabel: config.method.supportsCustomLabel ? config.label : nil
             ) else {
+                // Card numbers aren't in the offline copy, so they're missing until the first sync after launch.
+                let isWaitingForCard = config.method == .instapay && config.destination == nil
                 return PayoutLaunchPlan(
                     method: config.method,
                     providerDisplayName: providerName,
@@ -816,9 +884,15 @@ enum PayoutActionBuilder {
                     autoCopyAmountOnLaunch: false,
                     clipboardAmount: copyAmount,
                     copyItems: [],
-                    guidance: "The saved \(providerName) destination could not be verified and was blocked for safety.",
-                    secondaryTip: "Tap Edit above to update \(memberName)’s payout details.",
-                    blockingWarning: "Invalid saved payout destination — edit before sending."
+                    guidance: isWaitingForCard
+                        ? "Card numbers aren’t kept on this device while it’s offline. \(memberName)’s appears here once the app syncs."
+                        : "The saved \(providerName) destination could not be verified and was blocked for safety.",
+                    secondaryTip: isWaitingForCard
+                        ? "If it doesn’t appear, tap Edit above to enter it again."
+                        : "Tap Edit above to update \(memberName)’s payout details.",
+                    blockingWarning: isWaitingForCard
+                        ? "Waiting to sync the card number."
+                        : "Invalid saved payout destination — edit before sending."
                 )
             }
             validated = parsed
@@ -845,18 +919,29 @@ enum PayoutActionBuilder {
                     autoCopyAmountOnLaunch: true,
                     clipboardAmount: copyAmount,
                     copyItems: baseCopyItems,
-                    guidance: "Opens InstaPay with \(memberName) pre-selected and copies \(copyAmount) so you can paste the amount and confirm with your IPN PIN.",
-                    secondaryTip: "After sending in InstaPay, return here and mark the week as paid.",
+                    guidance: "Opens InstaPay on \(memberName) and copies \(copyAmount). InstaPay doesn’t let other apps fill in the amount, so paste or type it there, then confirm with your IPN PIN.",
+                    secondaryTip: "After sending in InstaPay, come back here to confirm it.",
                     blockingWarning: nil
                 )
             } else {
-                if let ipa = validated.destination, !ipa.isEmpty {
-                    baseCopyItems.insert(PayoutCopyItem(id: "handle", title: "InstaPay address", value: ipa), at: 0)
-                }
+                let recipient = validated.destination ?? ""
+                let card = PayoutInputParser.cardNumber(from: recipient)
+                let isMobile = PayoutInputParser.egyptianMobile(from: recipient) != nil
+                let title = card != nil ? "Card number" : isMobile ? "Mobile number" : "InstaPay address"
+                let target = card != nil ? "a card" : isMobile ? "a mobile number" : "an InstaPay address"
+                baseCopyItems.insert(PayoutCopyItem(
+                    id: "handle",
+                    title: title,
+                    value: recipient,
+                    displayValue: card.map { digits in
+                        stride(from: 0, to: digits.count, by: 4).map { String(digits.dropFirst($0).prefix(4)) }.joined(separator: " ")
+                    }
+                ), at: 0)
                 return PayoutLaunchPlan(
                     method: .instapay,
                     providerDisplayName: "InstaPay",
-                    primaryActionTitle: nil,
+                    primaryActionTitle: "Copy \(card != nil || isMobile ? "Number" : "Address") for InstaPay",
+                    // InstaPay answers "Invalid Link" to every link that doesn't name a person, even its own ipn://.
                     launchURL: nil,
                     verifiedOrigin: nil,
                     usesMessagesCompose: false,
@@ -865,9 +950,13 @@ enum PayoutActionBuilder {
                     autoCopyAmountOnLaunch: false,
                     clipboardAmount: copyAmount,
                     copyItems: baseCopyItems,
-                    guidance: "Copy \(memberName)’s InstaPay address and amount, then send in InstaPay.",
-                    secondaryTip: "Tip: Paste their InstaPay Share Link (https://ipn.eg/S/…) in payout settings for one-tap launch.",
-                    blockingWarning: nil
+                    guidance: "Copies \(memberName)’s \(card != nil ? "card number" : isMobile ? "mobile number" : title) and shows InstaPay at the bottom of the screen. Tap Open there, or open InstaPay yourself. Choose to send to \(target), paste it, then enter \(copyAmount).",
+                    secondaryTip: isMobile
+                        ? "The number must be registered with InstaPay. To open it straight on \(memberName), tap Edit above and scan their InstaPay QR."
+                        : "Check the name InstaPay shows before you confirm. If \(memberName) has InstaPay, tap Edit above and scan their QR to open it straight on them.",
+                    blockingWarning: nil,
+                    recipientToCopyOnLaunch: recipient,
+                    appStoreID: "1592108795"
                 )
             }
 
@@ -934,7 +1023,7 @@ enum PayoutActionBuilder {
                 clipboardAmount: copyAmount,
                 copyItems: baseCopyItems,
                 guidance: "Copy the wallet number and amount, then transfer via your mobile wallet app or InstaPay.",
-                secondaryTip: "After sending, return here and mark the week as paid.",
+                secondaryTip: "After sending, come back here to confirm it.",
                 blockingWarning: nil
             )
 
@@ -987,7 +1076,7 @@ enum PayoutActionBuilder {
                 clipboardAmount: copyAmount,
                 copyItems: baseCopyItems,
                 guidance: "Opens Venmo pre-filled with @\(handle), \(formattedMoney), and the week note.",
-                secondaryTip: "After confirming in Venmo, return here and mark the week as paid.",
+                secondaryTip: "After confirming in Venmo, come back here to confirm it.",
                 blockingWarning: nil
             )
 
@@ -1013,7 +1102,7 @@ enum PayoutActionBuilder {
                 clipboardAmount: copyAmount,
                 copyItems: baseCopyItems,
                 guidance: "Opens Cash App pre-filled with $\(tag) and \(formattedMoney).",
-                secondaryTip: "After confirming in Cash App, return here and mark the week as paid.",
+                secondaryTip: "After confirming in Cash App, come back here to confirm it.",
                 blockingWarning: nil
             )
 
@@ -1039,7 +1128,7 @@ enum PayoutActionBuilder {
                 clipboardAmount: copyAmount,
                 copyItems: baseCopyItems,
                 guidance: "Opens PayPal.Me pre-filled with \(handle) and \(formattedMoney).",
-                secondaryTip: "After confirming in PayPal, return here and mark the week as paid.",
+                secondaryTip: "After confirming in PayPal, come back here to confirm it.",
                 blockingWarning: nil
             )
 
@@ -1063,7 +1152,7 @@ enum PayoutActionBuilder {
                 clipboardAmount: copyAmount,
                 copyItems: baseCopyItems,
                 guidance: "Copies \(copyAmount) and opens \(origin ?? memberName + "’s link") over HTTPS.",
-                secondaryTip: "Verify the destination domain (\(origin ?? "unknown")) before sending, then return here and mark the week as paid.",
+                secondaryTip: "Verify the destination domain (\(origin ?? "unknown")) before sending, then come back here to confirm it.",
                 blockingWarning: nil
             )
 
@@ -1080,7 +1169,7 @@ enum PayoutActionBuilder {
                 autoCopyAmountOnLaunch: false,
                 clipboardAmount: copyAmount,
                 copyItems: baseCopyItems,
-                guidance: "Pay \(formattedMoney) to \(memberName) in person, then mark the week as paid.",
+                guidance: "Pay \(formattedMoney) to \(memberName) in person, then confirm it below.",
                 secondaryTip: nil,
                 blockingWarning: nil
             )
