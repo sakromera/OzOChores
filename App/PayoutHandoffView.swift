@@ -72,8 +72,8 @@ struct MemberPayoutSetupSheet: View {
                 Text("Recommended for \(household.currency)")
             } footer: {
                 Text(isEditingSelf
-                    ? "Your payout method is synced privately with your household in iCloud so admins can send your weekly rewards."
-                    : "Choose how you prefer to send weekly rewards to \(targetMember.displayName).")
+                    ? "Only your family can see this, so a parent can send you what you earn."
+                    : "Choose how you want to pay \(targetMember.displayName).")
             }
 
             if !secondaryMethods.isEmpty {
@@ -90,11 +90,11 @@ struct MemberPayoutSetupSheet: View {
                 Section {
                     Label {
                         let expected = selectedMethod.supportedCurrencies?.sorted().joined(separator: "/") ?? "another currency"
-                        Text("\(selectedMethod.displayName) sends \(expected) only, while this household tracks rewards in \(household.currency). Guided amount handoffs will be disabled for mismatched currencies.")
+                        Text("\(selectedMethod.displayName) only sends \(expected), and your family uses \(household.currency). OzOChores can’t fill in the amount for you.")
                             .font(.caption)
                     } icon: {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Tone.waiting.color)
                     }
                 }
             }
@@ -158,7 +158,7 @@ struct MemberPayoutSetupSheet: View {
                     if let pasteFeedback {
                         Text(pasteFeedback)
                             .font(.caption)
-                            .foregroundStyle(parsedPreview == nil ? .orange : .secondary)
+                            .foregroundStyle(parsedPreview == nil ? Tone.waiting.color : .secondary)
                     }
 
                     if selectedMethod.supportsCustomLabel {
@@ -190,7 +190,7 @@ struct MemberPayoutSetupSheet: View {
                                 .font(.caption)
                         } icon: {
                             Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
+                                .foregroundStyle(Tone.good.color)
                         }
                     }
                 } header: {
@@ -202,7 +202,7 @@ struct MemberPayoutSetupSheet: View {
 
             if originalSnapshot.method != nil {
                 Section {
-                    Button("Clear saved payout method", role: .destructive) {
+                    Button(isEditingSelf ? "Remove how I get paid" : "Remove how \(targetMember.displayName) gets paid", role: .destructive) {
                         clearSavedMethod(expectedPrevious: originalSnapshot)
                     }
                     .disabled(operation.busy)
@@ -217,7 +217,7 @@ struct MemberPayoutSetupSheet: View {
         }
         .themedListBackground(themeManager.theme)
         .keyboardDoneToolbar()
-        .navigationTitle(isEditingSelf ? "My Payout Method" : "\(targetMember.displayName)’s Payout")
+        .navigationTitle(isEditingSelf ? "How I get paid" : "How \(targetMember.displayName) gets paid")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
@@ -249,7 +249,7 @@ struct MemberPayoutSetupSheet: View {
             Button("Load latest") {
                 reloadFromLatestStoreRecord()
             }
-            Button(conflictAction == .clear ? "Clear anyway" : "Overwrite with mine", role: .destructive) {
+            Button(conflictAction == .clear ? "Remove anyway" : "Replace with mine", role: .destructive) {
                 switch conflictAction {
                 case .save:
                     save(expectedPrevious: nil)
@@ -259,7 +259,7 @@ struct MemberPayoutSetupSheet: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
-            Text("\(targetMember.displayName)’s payout method changed on another device while you were editing. Load the latest details or overwrite them with your change.")
+            Text("Someone changed how \(targetMember.displayName) gets paid while you were editing. Load their change, or replace it with yours.")
         }
     }
 
@@ -283,8 +283,8 @@ struct MemberPayoutSetupSheet: View {
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(Color.orange.opacity(0.15), in: Capsule())
-                                .foregroundStyle(.orange)
+                                .background(Tone.waiting.background, in: Capsule())
+                                .foregroundStyle(Tone.waiting.color)
                         }
                     }
                     Text(method.shortHint)
@@ -430,7 +430,7 @@ struct MemberPayoutSetupSheet: View {
     }
 }
 
-/// Admin-only guided payout handoff sheet. Launches the selected payment app / Messages without auto-locking the week.
+/// Where a parent pays: it opens the payment app or Messages, then records the payment. Nothing is locked on its own.
 struct PayoutHandoffSheet: View {
     @EnvironmentObject private var store: ChoresStore
     @EnvironmentObject private var themeManager: ThemeManager
@@ -461,6 +461,9 @@ struct PayoutHandoffSheet: View {
     /// Frozen when the confirmation opens. If the week changes while it's open, saving is refused and the admin checks again.
     @State private var paymentToConfirm: EarlyPayment?
     @State private var confirmingLock = false
+    @State private var confirmingCancelLock = false
+    /// The lock a confirmation was opened for. Another parent can replace it with their own while it's open.
+    @State private var confirmedPayoutID: String?
     @State private var operation = OperationStatus()
 
     private struct LaunchedTransferSnapshot: Equatable {
@@ -485,12 +488,6 @@ struct PayoutHandoffSheet: View {
         }
     }
 
-    private var isCurrentUserAdmin: Bool {
-        if store.isOwner { return true }
-        guard let uid = store.uid else { return false }
-        return store.memberRecord(for: uid)?.isAdmin == true
-    }
-
     /// Reads the live week directly from the store without falling back to stale initial state.
     private var liveWeek: RewardWeek? {
         store.weeks.first { $0.uid == memberID && $0.week == initialWeek.week }
@@ -510,27 +507,23 @@ struct PayoutHandoffSheet: View {
     }
 
     private var eligibilityError: String? {
-        guard isCurrentUserAdmin else {
-            return "Admin access is required to send rewards or mark weeks paid."
-        }
-        guard let week = liveWeek else {
-            return "This reward week is no longer available. Close and refresh Rewards."
-        }
+        guard store.isParent else { return "Only parents can pay." }
+        guard let week = liveWeek else { return "This week is no longer available. Close this and try again." }
         if week.paidAt != nil { return nil }
         if isEarlyPayment {
             if week.payoutId != nil {
-                return "This week is now locked for payment. Finish it under Previous weeks in Rewards."
+                return "This week is locked now. Close this, then finish paying it in Pay."
             }
             return week.approvedMinor > 0 || launchedTransfer != nil ? nil : "Nothing is left to pay for this week right now."
         }
         if week.pendingCount > 0 {
-            return "Resolve \(week.pendingCount) pending chore submission\(week.pendingCount == 1 ? "" : "s") before sending payment."
+            return "Review \(week.pendingCount) chore\(week.pendingCount == 1 ? "" : "s") before you pay."
         }
         if week.hasBalanceMismatch {
-            return "Locked balance differs from current submissions. Cancel the lock in Rewards and re-check before paying."
+            return "The week changed after it was locked. Cancel the lock and check the amount before you pay."
         }
         if week.approvedMinor <= 0 {
-            return "There is no remaining balance to pay for this week."
+            return "Nothing is left to pay for this week."
         }
         return nil
     }
@@ -573,20 +566,29 @@ struct PayoutHandoffSheet: View {
         } ?? false
 
         Form {
-            Section("Payment summary") {
-                LabeledContent("Member", value: memberName)
-                LabeledContent("Week", value: household.weekRangeLabel(for: initialWeek.week))
-                if let week, week.earlyPaidMinor > 0 {
-                    LabeledContent("Already paid", value: household.money(week.earlyPaidMinor))
+            Section {
+                SplitRow {
+                    Avatar(uid: memberID)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(memberName).font(.body.weight(.semibold))
+                        Text(weekCaption(week)).font(.caption).foregroundStyle(.secondary)
+                    }
+                } trailing: {
+                    if !isEarlyPayment {
+                        Text(household.money(displayAmountMinor)).font(.title3.bold()).monospacedDigit().fixedSize()
+                    }
                 }
                 if isEarlyPayment {
-                    LabeledContent("Left to pay", value: household.money(week?.approvedMinor ?? 0))
                     LabeledContent("Pay now (\(household.currency))") {
                         TextField("Amount", text: $earlyAmountText)
                             .keyboardType(.decimalPad)
                             .multilineTextAlignment(.trailing)
                             .font(.headline.bold())
                             .monospacedDigit()
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                            .frame(maxWidth: 140)
                             .focused($amountFocused)
                             .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidBeginEditingNotification)) { note in
                                 // Typing replaces the suggested amount instead of adding digits to it. UIKit places the
@@ -597,55 +599,13 @@ struct PayoutHandoffSheet: View {
                                 }
                             }
                     }
+                    // The field itself is only as big as its text.
+                    .contentShape(Rectangle())
+                    .onTapGesture { amountFocused = true }
                     if eligibilityError == nil, payable == nil, let week, week.paidAt == nil {
                         Text("Enter an amount up to \(household.money(week.approvedMinor)).")
                             .font(.caption)
-                            .foregroundStyle(.red)
-                    }
-                } else {
-                    LabeledContent("Amount") {
-                        Text(household.money(displayAmountMinor))
-                            .font(.headline.bold())
-                            .monospacedDigit()
-                    }
-                }
-                LabeledContent("Status") {
-                    if let week {
-                        if week.paidAt != nil {
-                            Text("Paid").foregroundStyle(.green).bold()
-                        } else if week.payoutId != nil {
-                            Text("Locked").foregroundStyle(.blue).bold()
-                        } else if isEarlyPayment {
-                            Text("Week still open").foregroundStyle(.secondary)
-                        } else {
-                            Text("Ready to pay").foregroundStyle(Color.accentColor).bold()
-                        }
-                    } else {
-                        Text("Unavailable").foregroundStyle(.secondary)
-                    }
-                }
-                HStack {
-                    Label {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(config.effectiveDisplayName)
-                                .font(.subheadline.weight(.semibold))
-                            if let detail = config.recipientDetail, !detail.isEmpty {
-                                Text(detail)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    } icon: {
-                        Image(systemName: config.method.systemImage)
-                            .foregroundStyle(.tint)
-                    }
-                    Spacer()
-                    if FeatureFlags.payoutMethodsEnabled && isCurrentUserAdmin && currentMember != nil {
-                        Button("Edit") {
-                            showingSetupSheet = true
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                            .foregroundStyle(Tone.bad.color)
                     }
                 }
             }
@@ -654,7 +614,8 @@ struct PayoutHandoffSheet: View {
                 Section {
                     Label(eligibilityError, systemImage: "exclamationmark.triangle.fill")
                         .font(.subheadline)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Tone.waiting.color)
+                    if store.isParent { cancelLockButton(week) }
                 }
             } else if let week, week.paidAt != nil {
                 Section {
@@ -662,49 +623,69 @@ struct PayoutHandoffSheet: View {
                         "This week has already been marked paid\(week.paidMethod.map { " via \($0.displayName)" } ?? "").",
                         systemImage: "checkmark.seal.fill"
                     )
-                    .foregroundStyle(.green)
+                    .foregroundStyle(Tone.good.color)
                 }
             } else if let week {
                 if amountDrifted {
                     Section {
                         Label {
                             if let launched = launchedTransfer {
-                                Text("Weekly balance changed from \(household.money(launched.amountMinor)) (when you launched \(launched.method.displayName)) to \(household.money(week.approvedMinor)). Verify the difference before marking paid.")
+                                Text("The amount went from \(household.money(launched.amountMinor)) to \(household.money(week.approvedMinor)) after you started paying with \(launched.method.displayName). Check the difference before you mark it as paid.")
                                     .font(.subheadline)
                             } else {
-                                Text("Weekly balance changed from \(household.money(acknowledgedAmountMinor)) to \(household.money(week.approvedMinor)) while this sheet was open.")
+                                Text("The amount went from \(household.money(acknowledgedAmountMinor)) to \(household.money(week.approvedMinor)) while this page was open.")
                                     .font(.subheadline)
                             }
                         } icon: {
                             Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(Tone.waiting.color)
                         }
-                        Button("Use updated balance (\(household.money(week.approvedMinor)))") {
+                        Button("Use the new amount (\(household.money(week.approvedMinor)))") {
                             acknowledgedAmountMinor = week.approvedMinor
                             launchedTransfer = nil
                         }
                         .buttonStyle(.bordered)
                     } header: {
-                        Text("Balance changed")
+                        Text("The amount changed")
                     }
                 }
 
                 if destinationDrifted {
                     Section {
                         Label(
-                            "\(memberName)’s saved payout details changed on another device after you started this transfer.",
+                            "Someone changed how \(memberName) gets paid after you started this payment.",
                             systemImage: "info.circle.fill"
                         )
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Tone.waiting.color)
                     }
                 }
 
                 Section {
+                    HStack {
+                        Label {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(config.effectiveDisplayName).font(.subheadline.weight(.semibold))
+                                if let detail = config.recipientDetail, !detail.isEmpty {
+                                    Text(detail).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        } icon: {
+                            Image(systemName: config.method.systemImage).foregroundStyle(.tint)
+                        }
+                        Spacer(minLength: 8)
+                        if FeatureFlags.payoutMethodsEnabled && currentMember != nil {
+                            Button("Edit") { showingSetupSheet = true }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .accessibilityLabel("Edit how \(memberName) gets paid")
+                        }
+                    }
+
                     if let blockingWarning = plan.blockingWarning {
                         Label(blockingWarning, systemImage: "exclamationmark.octagon.fill")
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Tone.waiting.color)
                     }
 
                     Text(plan.guidance)
@@ -724,10 +705,9 @@ struct PayoutHandoffSheet: View {
                             }
                             .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .filledButton()
                         .controlSize(.large)
                         .disabled(!canSend)
-                        .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
 
                         if let origin = plan.verifiedOrigin, config.method == .customLink {
                             Label("Destination domain: \(origin)", systemImage: "lock.shield")
@@ -759,7 +739,7 @@ struct PayoutHandoffSheet: View {
                     if let copiedNotice {
                         Label(copiedNotice, systemImage: "checkmark.circle.fill")
                             .font(.caption.weight(.medium))
-                            .foregroundStyle(.green)
+                            .foregroundStyle(Tone.good.color)
                     }
 
                     if let tip = plan.secondaryTip {
@@ -768,12 +748,12 @@ struct PayoutHandoffSheet: View {
                             .foregroundStyle(.secondary)
                     }
                 } header: {
-                    Text("Step 1 · Send via \(plan.providerDisplayName)")
+                    Text(config.method == .cash ? "Step 1 · Hand over the money" : "Step 1 · Send it with \(plan.providerDisplayName)")
                 }
 
                 Section {
                     if FeatureFlags.payoutMethodsEnabled {
-                        Picker("Paid via", selection: Binding(
+                        Picker("Paid with", selection: Binding(
                             get: { selectedRecordMethod },
                             set: { newValue in
                                 selectedRecordMethod = newValue
@@ -782,8 +762,7 @@ struct PayoutHandoffSheet: View {
                         )) {
                             Text("Not specified").tag(PayoutMethodKind?.none)
                             ForEach(PayoutMethodKind.ordered(for: household.currency)) { method in
-                                Label(method.displayName, systemImage: method.systemImage)
-                                    .tag(Optional(method))
+                                Text(method.displayName).tag(Optional(method))
                             }
                         }
                     }
@@ -791,7 +770,7 @@ struct PayoutHandoffSheet: View {
                     if overBalance > 0 {
                         Text("The week changed after you started, so this is now \(household.money(overBalance)) more than what’s left. Record it only if you already sent it. Otherwise, lower the amount.")
                             .font(.subheadline)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Tone.waiting.color)
                     }
 
                     Button {
@@ -806,6 +785,7 @@ struct PayoutHandoffSheet: View {
                                 method: selectedRecordMethod
                             )
                         } else {
+                            confirmedPayoutID = week.payoutId
                             confirmingMarkPaid = true
                         }
                     } label: {
@@ -814,33 +794,28 @@ struct PayoutHandoffSheet: View {
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(.green)
+                    .tint(Tone.approveFill)
                     .disabled(operation.busy || payable == nil)
 
                     if !isEarlyPayment && week.payoutId == nil {
-                        Button {
-                            confirmingLock = true
-                        } label: {
-                            Text("Lock balance first")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(operation.busy || payable == nil)
+                        Button("Lock the week first") { confirmingLock = true }
+                            .disabled(operation.busy || payable == nil)
                     }
+                    cancelLockButton(week)
 
                     OperationFeedback(status: operation)
                 } header: {
-                    Text("Step 2 · Confirm in OzOChores")
+                    Text("Step 2 · Record it here")
                 } footer: {
                     Text(isEarlyPayment
                         ? "Only record money you’ve already sent. The week stays open, and only what’s left is due at the end. To undo a payment, swipe left on it in the week’s activity."
-                        : "Opening a payment app does not lock this week automatically. Only mark as paid after you’ve sent the money.")
+                        : "Only mark it as paid after you’ve sent the money. Lock the week if you want nothing to change while you pay.")
                 }
             }
         }
         .themedListBackground(themeManager.theme)
         .keyboardDoneToolbar()
-        .navigationTitle("Send Reward")
+        .navigationTitle("Pay \(memberName)")
         .navigationBarTitleDisplayMode(.inline)
         .interactiveDismissDisabled(operation.busy)
         .toolbar {
@@ -910,7 +885,7 @@ struct PayoutHandoffSheet: View {
             Button("Mark as paid") {
                 guard let week = liveWeek, payableMinor != nil else { return }
                 operation.run {
-                    if let payoutId = week.payoutId {
+                    if let payoutId = confirmedPayoutID {
                         try await store.pay(
                             uid: week.uid,
                             week: week.week,
@@ -944,7 +919,7 @@ struct PayoutHandoffSheet: View {
                 dismiss()
             }
         } message: { saved in
-            Text("Your earlier payment of \(household.money(saved.amountMinor)) to \(memberName) was saved. Nothing else was recorded. To record another payment, start again from Rewards.")
+            Text("Your earlier payment of \(household.money(saved.amountMinor)) to \(memberName) was saved. Nothing else was recorded. To record another payment, start again from Pay.")
         }
         .alert(
             "Payment error",
@@ -954,8 +929,17 @@ struct PayoutHandoffSheet: View {
         } message: {
             Text(operation.error ?? "")
         }
-        .alert("Lock week for payment", isPresented: $confirmingLock) {
-            Button("Lock balance") {
+        .alert("Cancel the lock?", isPresented: $confirmingCancelLock) {
+            Button("Cancel lock", role: .destructive) {
+                guard let payoutId = confirmedPayoutID else { return }
+                operation.run { try await store.cancelPayout(uid: memberID, week: initialWeek.week, payoutId: payoutId) }
+            }
+            Button("Go back", role: .cancel) {}
+        } message: {
+            Text("Only do this if you haven’t paid. The week opens again for chores and changes.")
+        }
+        .alert("Lock the week?", isPresented: $confirmingLock) {
+            Button("Lock week") {
                 guard let week = liveWeek, payableMinor != nil else { return }
                 operation.run {
                     try await store.preparePayout(
@@ -968,6 +952,27 @@ struct PayoutHandoffSheet: View {
             Button("Go back", role: .cancel) {}
         } message: {
             Text("Lock \(memberName)’s week at \(household.money(acknowledgedAmountMinor)) so nothing changes while you send the payment.")
+        }
+    }
+
+    private func weekCaption(_ week: RewardWeek?) -> String {
+        let range = household.weekRangeLabel(for: initialWeek.week)
+        guard let week else { return range }
+        let paid = week.earlyPaidMinor > 0 ? "\(household.money(week.earlyPaidMinor)) already paid" : nil
+        let state = week.paidAt != nil ? "Paid"
+            : week.payoutId != nil ? "Locked"
+            : isEarlyPayment ? "\(household.money(week.approvedMinor)) left so far" : nil
+        return [range, state, paid].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    @ViewBuilder
+    private func cancelLockButton(_ week: RewardWeek?) -> some View {
+        if let week, week.payoutId != nil, week.paidAt == nil {
+            Button("Cancel lock", role: .destructive) {
+                confirmedPayoutID = week.payoutId
+                confirmingCancelLock = true
+            }
+                .disabled(operation.busy)
         }
     }
 
@@ -1052,167 +1057,8 @@ struct PayoutHandoffSheet: View {
     }
 }
 
-/// Compact admin confirmation sheet for marking a week paid directly while choosing the exact method used (or leaving unspecified).
-struct ConfirmMarkPaidSheet: View {
-    @EnvironmentObject private var store: ChoresStore
-    @EnvironmentObject private var themeManager: ThemeManager
-    @Environment(\.dismiss) private var dismiss
-
-    let household: Household
-    let initialWeek: RewardWeek
-    let isLockedPayout: Bool
-    private let originalPayoutId: String?
-
-    @State private var selectedMethod: PayoutMethodKind?
-    @State private var acknowledgedAmountMinor: Int
-    @State private var operation = OperationStatus()
-
-    init(household: Household, week: RewardWeek, member: Member?, isLockedPayout: Bool) {
-        self.household = household
-        self.initialWeek = week
-        self.isLockedPayout = isLockedPayout
-        self.originalPayoutId = week.payoutId
-        _acknowledgedAmountMinor = State(initialValue: week.approvedMinor)
-        if FeatureFlags.payoutMethodsEnabled,
-           let saved = member?.payoutMethod,
-           saved.supportsCurrency(household.currency) {
-            _selectedMethod = State(initialValue: saved)
-        } else {
-            _selectedMethod = State(initialValue: nil)
-        }
-    }
-
-    private var liveWeek: RewardWeek? {
-        store.weeks.first { $0.uid == initialWeek.uid && $0.week == initialWeek.week }
-    }
-
-    private var isCurrentUserAdmin: Bool {
-        if store.isOwner { return true }
-        guard let uid = store.uid else { return false }
-        return store.memberRecord(for: uid)?.isAdmin == true
-    }
-
-    var body: some View {
-        let week = liveWeek
-        let name = store.name(for: initialWeek.uid)
-        let amountDrifted = week.map { $0.approvedMinor != acknowledgedAmountMinor } ?? false
-        let lockStateChanged = week.map { $0.payoutId != originalPayoutId } ?? false
-        let eligible = isCurrentUserAdmin
-            && week != nil
-            && week?.paidAt == nil
-            && !lockStateChanged
-            && week?.pendingCount == 0
-            && week?.hasBalanceMismatch == false
-            && (week?.approvedMinor ?? 0) > 0
-
-        Form {
-            Section("Payment details") {
-                LabeledContent("Member", value: name)
-                LabeledContent("Week", value: household.weekRangeLabel(for: initialWeek.week))
-                if let week, week.earlyPaidMinor > 0 {
-                    LabeledContent("Already paid", value: household.money(week.earlyPaidMinor))
-                }
-                LabeledContent("Amount") {
-                    Text(household.money(week?.approvedMinor ?? acknowledgedAmountMinor))
-                        .font(.headline.bold())
-                        .monospacedDigit()
-                }
-                if FeatureFlags.payoutMethodsEnabled {
-                    Picker("Paid via", selection: $selectedMethod) {
-                        Text("Not specified").tag(PayoutMethodKind?.none)
-                        ForEach(PayoutMethodKind.ordered(for: household.currency)) { method in
-                            Label(method.displayName, systemImage: method.systemImage)
-                                .tag(Optional(method))
-                        }
-                    }
-                }
-            }
-
-            if !isCurrentUserAdmin {
-                Section {
-                    Label("Admin access is required to mark weeks paid.", systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                }
-            } else if week?.paidAt != nil {
-                Section {
-                    Label("This week has already been marked paid.", systemImage: "checkmark.seal.fill")
-                        .foregroundStyle(.green)
-                }
-            } else if lockStateChanged {
-                Section {
-                    Label(
-                        "Payment lock status changed on another device. Close this sheet and review the latest week status before confirming.",
-                        systemImage: "exclamationmark.triangle.fill"
-                    )
-                    .foregroundStyle(.orange)
-                }
-            } else if amountDrifted, let week {
-                Section {
-                    Label(
-                        "Balance changed from \(household.money(acknowledgedAmountMinor)) to \(household.money(week.approvedMinor)).",
-                        systemImage: "exclamationmark.triangle.fill"
-                    )
-                    .foregroundStyle(.orange)
-                    Button("Confirm updated amount (\(household.money(week.approvedMinor)))") {
-                        acknowledgedAmountMinor = week.approvedMinor
-                    }
-                    .buttonStyle(.bordered)
-                }
-            }
-
-            Section {
-                Button {
-                    guard let week, eligible, !amountDrifted, !lockStateChanged else { return }
-                    operation.run {
-                        if let payoutId = originalPayoutId {
-                            try await store.pay(
-                                uid: week.uid,
-                                week: week.week,
-                                expectedMinor: acknowledgedAmountMinor,
-                                payoutId: payoutId,
-                                paymentMethod: selectedMethod
-                            )
-                        } else {
-                            try await store.oneStepPay(
-                                uid: week.uid,
-                                week: week.week,
-                                expectedMinor: acknowledgedAmountMinor,
-                                paymentMethod: selectedMethod
-                            )
-                        }
-                        dismiss()
-                    }
-                } label: {
-                    Text("Mark week as paid")
-                        .fontWeight(.semibold)
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.green)
-                .disabled(operation.busy || !eligible || amountDrifted)
-
-                OperationFeedback(status: operation)
-            } footer: {
-                Text(isLockedPayout
-                    ? "Confirm you’ve already paid \(household.money(acknowledgedAmountMinor)) to \(name). Their week will stay locked."
-                    : "Confirm you paid \(household.money(acknowledgedAmountMinor)) to \(name) outside the app. This locks and marks the week as paid permanently.")
-            }
-        }
-        .themedListBackground(themeManager.theme)
-        .navigationTitle("Mark as Paid")
-        .navigationBarTitleDisplayMode(.inline)
-        .interactiveDismissDisabled(operation.busy)
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                Button("Cancel") { dismiss() }
-                    .disabled(operation.busy)
-            }
-        }
-    }
-}
-
 @MainActor
-private func topViewController() -> UIViewController? {
+func topViewController() -> UIViewController? {
     var top = UIApplication.shared.connectedScenes
         .compactMap { ($0 as? UIWindowScene)?.keyWindow?.rootViewController }.first
     while let presented = top?.presentedViewController { top = presented }

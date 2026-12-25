@@ -36,71 +36,41 @@ enum AppTheme: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// Links, prices and icons. Lighter in dark mode, so they stay readable on dark cards.
     var accent: Color {
         switch self {
-        case .oceanMint: Color(hex: 0x0A8499)
-        case .sunnyFamily: Color(hex: 0xE85A28)
+        case .oceanMint: Color(light: 0x08758A, dark: 0x4CC9DE)
+        case .sunnyFamily: Color(light: 0xB8400E, dark: 0xFF9A62)
+        case .royalBerry: Color(light: 0x5B4FE8, dark: 0xA9A0FF)
+        case .botanicalSage: Color(light: 0x1A7050, dark: 0x5CC79A)
+        }
+    }
+
+    /// Filled buttons. The same in both modes, because their white text needs a dark color behind it.
+    var fill: Color {
+        switch self {
+        case .oceanMint: Color(hex: 0x08758A)
+        case .sunnyFamily: Color(hex: 0xB8400E)
         case .royalBerry: Color(hex: 0x5B4FE8)
-        case .botanicalSage: Color(hex: 0x1E7F5C)
+        case .botanicalSage: Color(hex: 0x1A7050)
         }
     }
 
-    var heroStart: Color {
+    var heroColors: [Color] {
         switch self {
-        case .oceanMint: Color(hex: 0x0A8499)
-        case .sunnyFamily: Color(hex: 0xF26430)
-        case .royalBerry: Color(hex: 0x5B4FE8)
-        case .botanicalSage: Color(hex: 0x1E7F5C)
-        }
-    }
-
-    var heroEnd: Color {
-        switch self {
-        case .oceanMint: Color(hex: 0x175BC7)
-        case .sunnyFamily: Color(hex: 0xF79D2B)
-        case .royalBerry: Color(hex: 0x9B51E0)
-        case .botanicalSage: Color(hex: 0x2E9B72)
-        }
-    }
-
-    var positive: Color {
-        switch self {
-        case .oceanMint: Color(hex: 0x15AE76)
-        case .sunnyFamily: Color(hex: 0x2EAD6B)
-        case .royalBerry: Color(hex: 0x1FB87A)
-        case .botanicalSage: Color(hex: 0x2E9B72)
-        }
-    }
-
-    var rewardGold: Color {
-        switch self {
-        case .oceanMint: Color(hex: 0xF5A623)
-        case .sunnyFamily: Color(hex: 0xF7B32B)
-        case .royalBerry: Color(hex: 0xF5B731)
-        case .botanicalSage: Color(hex: 0xD9822B)
-        }
-    }
-
-    var secondaryAccent: Color {
-        switch self {
-        case .oceanMint: Color(hex: 0x175BC7)
-        case .sunnyFamily: Color(hex: 0xF7B32B)
-        case .royalBerry: Color(hex: 0xE04F8B)
-        case .botanicalSage: Color(hex: 0xD9822B)
+        case .oceanMint: [Color(hex: 0x08758A), Color(hex: 0x175BC7)]
+        case .sunnyFamily: [Color(hex: 0xF26430), Color(hex: 0xF79D2B)]
+        case .royalBerry: [Color(hex: 0x5B4FE8), Color(hex: 0x8E44D6)]
+        case .botanicalSage: [Color(hex: 0x1A7050), Color(hex: 0x257F5D)]
         }
     }
 
     var heroGradient: LinearGradient {
-        LinearGradient(
-            colors: [heroStart, heroEnd],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
+        LinearGradient(colors: heroColors, startPoint: .topLeading, endPoint: .bottomTrailing)
     }
 
-    var swatches: [Color] {
-        [heroStart, heroEnd, positive, rewardGold]
-    }
+    /// Text on the gradient. White is too faint on orange.
+    var onHero: Color { self == .sunnyFamily ? Color(hex: 0x3A1800) : .white }
 
     func canvas(for scheme: ColorScheme) -> Color {
         switch (self, scheme) {
@@ -182,6 +152,48 @@ extension Color {
         let b = Double(hex & 0xFF) / 255.0
         self.init(.sRGB, red: r, green: g, blue: b, opacity: alpha)
     }
+
+    init(light: UInt32, dark: UInt32) {
+        self.init(uiColor: UIColor { UIColor(Color(hex: $0.userInterfaceStyle == .dark ? dark : light)) })
+    }
+}
+
+/// Badge and message colors. They're the same in every theme, so "Approved" never blends into a green one.
+enum Tone {
+    case waiting, good, bad, paid, neutral
+
+    var color: Color {
+        switch self {
+        case .waiting: Color(light: 0x8A4B00, dark: 0xFFC27A)
+        case .good: Color(light: 0x17663A, dark: 0x7FDDA5)
+        case .bad: Color(light: 0xB3261E, dark: 0xFF9D94)
+        case .paid: Color(light: 0x1D4E9E, dark: 0x9CC2FF)
+        case .neutral: .secondary
+        }
+    }
+
+    var background: Color {
+        switch self {
+        case .waiting: Color(light: 0xFFF0DB, dark: 0x3B2A14)
+        case .good: Color(light: 0xE0F5E7, dark: 0x17331F)
+        case .bad: Color(light: 0xFDE7E5, dark: 0x3F1D1B)
+        case .paid: Color(light: 0xE3EDFC, dark: 0x1A2C49)
+        case .neutral: .secondary.opacity(0.15)
+        }
+    }
+
+    /// Color alone isn't enough to tell badges apart.
+    var symbol: String? {
+        switch self {
+        case .waiting: "clock"
+        case .good, .paid: "checkmark"
+        case .bad: "arrow.uturn.backward"
+        case .neutral: nil
+        }
+    }
+
+    /// White text on it is readable, unlike on the system green.
+    static let approveFill = Color(hex: 0x1B7F3B)
 }
 
 private struct InsideMainTabBarKey: EnvironmentKey {
@@ -198,19 +210,31 @@ extension EnvironmentValues {
 private struct ThemedListBackgroundModifier: ViewModifier {
     let theme: AppTheme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.insideMainTabBar) private var insideMainTabBar
+    @State private var width: CGFloat = 0
+
+    /// iPad shows the tabs at the top of the screen since iPadOS 18.
+    private var hasBottomTabBar: Bool {
+        guard #available(iOS 18, *), UIDevice.current.userInterfaceIdiom == .pad else { return insideMainTabBar }
+        return insideMainTabBar && sizeClass == .compact
+    }
 
     func body(content: Content) -> some View {
         let surface = theme.canvas(for: colorScheme)
+        // Keeps a price next to its chore on wide screens.
+        let sideMargin = (width - 700) / 2
         content
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .background(surface.ignoresSafeArea())
             .toolbarBackground(surface, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
-            .contentMargins(.bottom, insideMainTabBar ? 20 : 16, for: .scrollContent)
+            .contentMargins(.bottom, hasBottomTabBar ? 20 : 16, for: .scrollContent)
+            .contentMargins(.horizontal, sideMargin > 20 ? sideMargin : nil, for: .scrollContent)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
             .overlay(alignment: .bottom) {
-                if insideMainTabBar {
+                if hasBottomTabBar {
                     // Sits strictly between tab content and iOS's floating Liquid Glass tab bar so scrolled rows never bleed behind the pill.
                     GeometryReader { proxy in
                         VStack(spacing: 0) {
@@ -226,6 +250,18 @@ private struct ThemedListBackgroundModifier: ViewModifier {
                     .allowsHitTesting(false)
                 }
             }
+    }
+}
+
+private struct HidesTabsModifier: ViewModifier {
+    let hides: Bool
+    @Environment(\.insideMainTabBar) private var insideMainTabBar
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.insideMainTabBar, insideMainTabBar && !hides)
+            // On iPad the tabs are at the top, out of the way.
+            .toolbar(hides && UIDevice.current.userInterfaceIdiom == .phone ? .hidden : .automatic, for: .tabBar)
     }
 }
 
@@ -308,120 +344,182 @@ extension View {
         modifier(ThemedListBackgroundModifier(theme: theme))
     }
 
+    /// For pages whose buttons at the bottom take the place of the tabs.
+    func hidesTabs(_ hides: Bool) -> some View {
+        modifier(HidesTabsModifier(hides: hides))
+    }
+
     func keyboardDoneToolbar() -> some View {
         modifier(KeyboardDoneToolbarModifier())
     }
 }
 
-struct RewardHeroCard: View {
-    let theme: AppTheme
-    var memberName: String? = nil
-    let weekLabel: String
-    let earnedText: String
-    let pendingText: String
-    var adHocText: String? = nil
-    var deductedText: String? = nil
-    var paidText: String? = nil
-    var carriedText: String? = nil
-    /// The member owes money, so `earnedText` is a negative balance.
-    var owes = false
-    let approvedCount: Int
-    let pendingCount: Int
+private struct FilledButtonModifier: ViewModifier {
+    @EnvironmentObject private var themeManager: ThemeManager
+
+    func body(content: Content) -> some View {
+        content
+            .buttonStyle(.borderedProminent)
+            .tint(themeManager.theme.fill)
+    }
+}
+
+extension View {
+    /// The main button on a page.
+    func filledButton() -> some View {
+        modifier(FilledButtonModifier())
+    }
+
+    /// For cards that fill a whole list row, such as `HeroCard`.
+    func bareListRow() -> some View {
+        listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+    }
+
+    /// A handful of chores doesn't need a search field above it.
+    @ViewBuilder
+    func choreSearch(_ text: Binding<String>, among count: Int) -> some View {
+        if count > 8 || !text.wrappedValue.isEmpty {
+            searchable(text: text, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search chores")
+        } else {
+            self
+        }
+    }
+}
+
+/// The colored card at the top of a page: one amount, and a few short lines about it.
+struct HeroCard: View {
+    @EnvironmentObject private var themeManager: ThemeManager
+    var title: String?
+    let amount: String
+    let details: [String]
+    var showsStar = false
 
     var body: some View {
-        let totalCount = approvedCount + pendingCount
-        let progress = totalCount > 0 ? Double(approvedCount) / Double(totalCount) : 0
-        let percent = Int((progress * 100).rounded())
-        let headerTitle = memberName.map { "\($0) · \(weekLabel)" } ?? "This week · \(weekLabel)"
-        let subtitle: String = {
-            var parts = [owes ? (memberName == nil ? "You owe this" : "Owes this")
-                : deductedText != nil || adHocText != nil || carriedText != nil ? "Net earned" : "Earned"]
-            parts.append("Pending \(pendingText)")
-            if let adHocText { parts.append("Bonuses \(adHocText)") }
-            if let deductedText { parts.append("Deductions -\(deductedText)") }
-            if let carriedText { parts.append("Earlier weeks \(carriedText)") }
-            return parts.joined(separator: " · ")
-        }()
-
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 14) {
-                ZStack {
-                    Circle()
-                        .fill(
-                            LinearGradient(
-                                colors: [Color(hex: 0xFFE066), theme.rewardGold],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .frame(width: 52, height: 52)
-                        .shadow(color: .black.opacity(0.18), radius: 6, y: 3)
-                    Image(systemName: "star.fill")
-                        .font(.title3.bold())
-                        .foregroundStyle(.white)
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(headerTitle)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.88))
-                    Text(earnedText)
-                        .font(.system(.title, design: .rounded, weight: .bold))
-                        .monospacedDigit()
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                    Text(subtitle)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.9))
-                        .lineLimit(3)
-                    if let paidText {
-                        Text("Already paid \(paidText)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                    }
-                }
-                Spacer(minLength: 0)
+        HStack(spacing: 14) {
+            if showsStar {
+                Image(systemName: "star.fill")
+                    .font(.title3)
+                    .foregroundStyle(Color(hex: 0x7A4B00))
+                    .frame(width: 48, height: 48)
+                    .background(Color(hex: 0xFFD873), in: Circle())
+                    .accessibilityHidden(true)
             }
-
-            if totalCount > 0 {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("\(approvedCount) of \(totalCount) chore\(totalCount == 1 ? "" : "s") approved")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white.opacity(0.92))
-                        Spacer()
-                        Text("\(percent)%")
-                            .font(.caption.bold())
-                            .monospacedDigit()
-                            .foregroundStyle(.white)
-                    }
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(.white.opacity(0.25))
-                            Capsule()
-                                .fill(
-                                    LinearGradient(
-                                        colors: [Color(hex: 0x7CF5B5), .white],
-                                        startPoint: .leading,
-                                        endPoint: .trailing
-                                    )
-                                )
-                                .frame(width: max(8, geo.size.width * progress))
-                        }
-                    }
-                    .frame(height: 8)
-                }
-            } else {
-                Text("No chores submitted yet this week.")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.85))
+            VStack(alignment: .leading, spacing: 2) {
+                if let title { Text(title).font(.subheadline.weight(.medium)) }
+                Text(amount)
+                    .font(.system(.title, design: .rounded, weight: .bold))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                ForEach(details, id: \.self) { Text($0).font(.subheadline) }
             }
+            Spacer(minLength: 0)
         }
+        .foregroundStyle(themeManager.theme.onHero)
         .padding(18)
-        .background(theme.heroGradient, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .shadow(color: theme.heroStart.opacity(0.24), radius: 12, y: 6)
+        .background(themeManager.theme.heroGradient, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// A row with an amount or a button on the right, or below when very large text needs the whole width.
+struct SplitRow<Leading: View, Trailing: View>: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ViewBuilder let leading: Leading
+    @ViewBuilder let trailing: Trailing
+
+    var body: some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 8))
+        layout {
+            HStack(spacing: 12) { leading }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            trailing
+        }
+        .contentShape(Rectangle())
+    }
+}
+
+struct StatusChip: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let title: String
+    let tone: Tone
+    var symbol: String?
+
+    init(_ title: String, _ tone: Tone, symbol: String? = nil) {
+        self.title = title
+        self.tone = tone
+        self.symbol = symbol ?? tone.symbol
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if let symbol { Image(systemName: symbol).accessibilityHidden(true) }
+            Text(title)
+        }
+        .font(.caption2.weight(.semibold))
+        .fixedSize(horizontal: !dynamicTypeSize.isAccessibilitySize, vertical: true)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(tone.background, in: Capsule())
+        .foregroundStyle(tone.color)
+    }
+}
+
+/// What a chore pays, in gold so a child sees it first.
+struct RewardPill: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.subheadline.weight(.bold))
+            .monospacedDigit()
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color(hex: 0xFFD873), in: Capsule())
+            .foregroundStyle(Color(hex: 0x4A2E00))
+    }
+}
+
+struct IconTile: View {
+    let symbol: String
+
+    init(symbol: String) { self.symbol = symbol }
+
+    init(chore: Chore) { self.init(choreID: chore.id, title: chore.title) }
+
+    /// The icon of the chore's room. Chores people wrote themselves share one.
+    init(choreID: String, title: String) {
+        symbol = ChoreMarketplaceCatalog.category(id: choreID, title: title)?.symbol ?? "sparkles"
+    }
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: 16, weight: .semibold))
+            .foregroundStyle(.tint)
+            .frame(width: 36, height: 36)
+            .background(.tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .accessibilityHidden(true)
+    }
+}
+
+/// A person's initial on a color of their own, which is the same on everyone's phone.
+struct Avatar: View {
+    @EnvironmentObject private var store: ChoresStore
+    let uid: String
+
+    var body: some View {
+        Text(store.name(for: uid).prefix(1).uppercased())
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: 36, height: 36)
+            .background(store.avatarColor(for: uid), in: Circle())
+            .accessibilityHidden(true)
     }
 }
 
@@ -429,31 +527,19 @@ struct ThemePickerView: View {
     @EnvironmentObject private var themeManager: ThemeManager
     let household: Household
 
-    private let columns = [
-        GridItem(.flexible(), spacing: 12),
-        GridItem(.flexible(), spacing: 12),
-    ]
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                RewardHeroCard(
-                    theme: themeManager.theme,
-                    weekLabel: household.weekRangeLabel(for: household.week(containing: Date())),
-                    earnedText: household.money(250 * Int(NSDecimalNumber(decimal: household.scale).intValue)),
-                    pendingText: household.money(50 * Int(NSDecimalNumber(decimal: household.scale).intValue)),
-                    approvedCount: 3,
-                    pendingCount: 1
+                HeroCard(
+                    amount: household.money(25 * NSDecimalNumber(decimal: household.scale).intValue),
+                    details: ["earned this week"],
+                    showsStar: true
                 )
 
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Color Theme")
+                    Text("Color")
                         .font(.headline)
-                    LazyVGrid(columns: columns, spacing: 12) {
-                        ForEach(AppTheme.allCases) { option in
-                            themeCard(option)
-                        }
-                    }
+                    ThemeGrid()
                 }
 
                 VStack(alignment: .leading, spacing: 10) {
@@ -467,7 +553,7 @@ struct ThemePickerView: View {
                     .pickerStyle(.segmented)
                 }
 
-                Text("Your theme is saved on this iPhone only, so each family member can pick their own favorite color.")
+                Text("Your color is saved on this device only, so everyone in the family can pick their own.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
@@ -485,8 +571,20 @@ struct ThemePickerView: View {
             .padding(16)
         }
         .themedListBackground(themeManager.theme)
-        .navigationTitle("Appearance & Theme")
+        .navigationTitle("Color")
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct ThemeGrid: View {
+    @EnvironmentObject private var themeManager: ThemeManager
+
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+            ForEach(AppTheme.allCases) { option in
+                themeCard(option)
+            }
+        }
     }
 
     private func themeCard(_ option: AppTheme) -> some View {
@@ -501,22 +599,10 @@ struct ThemePickerView: View {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(option.heroGradient)
                         .frame(height: 64)
-                        .overlay(alignment: .bottomLeading) {
-                            HStack(spacing: 5) {
-                                ForEach(Array(option.swatches.enumerated()), id: \.offset) { _, color in
-                                    Circle()
-                                        .fill(color)
-                                        .frame(width: 14, height: 14)
-                                        .overlay(Circle().stroke(.white.opacity(0.9), lineWidth: 1.5))
-                                }
-                            }
-                            .padding(8)
-                        }
                     if selected {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.body)
-                            .foregroundStyle(.white)
-                            .shadow(radius: 2)
+                            .foregroundStyle(option.onHero)
                             .padding(8)
                     }
                 }
@@ -536,7 +622,7 @@ struct ThemePickerView: View {
             .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(selected ? option.accent : Color.clear, lineWidth: 2)
+                    .strokeBorder(selected ? option.accent : Color.clear, lineWidth: 2)
             )
         }
         .buttonStyle(.plain)

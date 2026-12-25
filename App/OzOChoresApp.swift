@@ -244,7 +244,7 @@ struct OperationFeedback: View {
     var body: some View {
         if status.busy { ProgressView() }
         if let error = status.error {
-            Text(error).foregroundStyle(.red).accessibilityAddTraits(.updatesFrequently)
+            Text(error).foregroundStyle(Tone.bad.color).accessibilityAddTraits(.updatesFrequently)
         }
     }
 }
@@ -273,7 +273,7 @@ struct SessionView: View {
                     Text(message)
                 } actions: {
                     Button("Try again") { Task { await store.reloadSession() } }
-                        .buttonStyle(.borderedProminent)
+                        .filledButton()
                 }
             case .onboarding:
                 OnboardingView(path: $onboardingPath)
@@ -287,7 +287,7 @@ struct SessionView: View {
             case .failed(let message):
                 ContentUnavailableView {
                     Label(
-                        store.pendingInvite != nil ? "Could not accept invitation" : "Could not load household",
+                        store.pendingInvite != nil ? "Couldn’t accept the invite" : "Couldn’t load your family",
                         systemImage: "exclamationmark.icloud"
                     )
                 } description: {
@@ -295,7 +295,7 @@ struct SessionView: View {
                 } actions: {
                     if store.pendingInvite != nil {
                         Button("Retry invite") { Task { await store.retryPendingInvite() } }
-                            .buttonStyle(.borderedProminent)
+                            .filledButton()
                         Button("Back to setup") {
                             onboardingPath = [.join(notFound: false)]
                             Task { await store.dismissPendingInvite() }
@@ -303,7 +303,7 @@ struct SessionView: View {
                             .buttonStyle(.bordered)
                     } else {
                         Button("Retry") { Task { await store.reloadSession() } }
-                            .buttonStyle(.borderedProminent)
+                            .filledButton()
                     }
                 }
             }
@@ -367,7 +367,7 @@ private struct OnboardingView: View {
                 VStack(spacing: 12) {
                     Image(systemName: "house.fill")
                         .font(.system(size: badgeSize * 0.48))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(themeManager.theme.onHero)
                         .frame(width: badgeSize, height: badgeSize)
                         .background(themeManager.theme.heroGradient, in: RoundedRectangle(cornerRadius: badgeSize * 0.26, style: .continuous))
                         .padding(.top, 32)
@@ -439,26 +439,27 @@ private struct SetupCard: View {
     var prominent = false
 
     var body: some View {
+        let onHero = themeManager.theme.onHero
         HStack(spacing: 14) {
             Image(systemName: systemImage)
                 .font(.title2)
-                .foregroundStyle(prominent ? AnyShapeStyle(.white) : AnyShapeStyle(.tint))
+                .foregroundStyle(prominent ? AnyShapeStyle(onHero) : AnyShapeStyle(.tint))
                 .frame(minWidth: 42)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.headline)
                 Text(subtitle)
                     .font(.subheadline)
-                    .foregroundStyle(prominent ? AnyShapeStyle(.white.opacity(0.9)) : AnyShapeStyle(.secondary))
+                    .foregroundStyle(prominent ? AnyShapeStyle(onHero) : AnyShapeStyle(.secondary))
             }
             .multilineTextAlignment(.leading)
             Spacer(minLength: 4)
             Image(systemName: "chevron.right")
                 .font(.footnote.weight(.semibold))
-                .foregroundStyle(prominent ? AnyShapeStyle(.white.opacity(0.9)) : AnyShapeStyle(.tertiary))
+                .foregroundStyle(prominent ? AnyShapeStyle(onHero) : AnyShapeStyle(.tertiary))
                 .accessibilityHidden(true)
         }
-        .foregroundStyle(prominent ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
+        .foregroundStyle(prominent ? AnyShapeStyle(onHero) : AnyShapeStyle(.primary))
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
@@ -492,9 +493,12 @@ private struct StartFamilyView: View {
         }()
         Form {
             Section {
-                TextField("Your name", text: $displayName)
-                    .textContentType(.givenName)
-                TextField("Family name", text: $name)
+                Group {
+                    TextField("Your name", text: $displayName)
+                        .textContentType(.givenName)
+                    TextField("Family name", text: $name)
+                }
+                .submitLabel(.done)
             } header: {
                 Text("About you")
             } footer: {
@@ -540,10 +544,9 @@ private struct StartFamilyView: View {
                         .font(.headline)
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .filledButton()
                 .controlSize(.large)
-                .listRowInsets(EdgeInsets())
-                .listRowBackground(Color.clear)
+                .bareListRow()
                 .disabled(missingYourName || missingFamilyName || operation.busy)
                 OperationFeedback(status: operation)
             } footer: {
@@ -553,7 +556,6 @@ private struct StartFamilyView: View {
             }
         }
         .themedListBackground(themeManager.theme)
-        .keyboardDoneToolbar()
         .navigationTitle("Start your family")
         .navigationBarBackButtonHidden(operation.busy)
     }
@@ -573,7 +575,7 @@ private struct JoinFamilyView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 12) {
-                Text("On the parent’s iPhone, open OzOChores and tap **Invite Member** on Home. Then choose a way to join:")
+                Text("On the parent’s iPhone, open OzOChores, tap **+** on Home and choose **Invite someone**. Then pick a way to join:")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.bottom, 8)
@@ -679,25 +681,32 @@ private struct JoinProfileView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Welcome to \(household.name)") {
+                Section {
                     TextField("Your name", text: $displayName)
-                    Text("Your family admin will see this name on your chore submissions and weekly rewards.")
-                        .font(.footnote).foregroundStyle(.secondary)
+                } footer: {
+                    Text("Your family sees this name next to your chores.")
+                }
+                Section("Pick your color") {
+                    ThemeGrid().padding(.vertical, 8).bareListRow()
                 }
                 Section {
-                    Button("Finish joining") {
+                    Button {
                         operation.run {
                             try await store.completeJoin(displayName: displayName)
                         }
+                    } label: {
+                        Text("Finish joining").font(.headline).frame(maxWidth: .infinity)
                     }
-                    .frame(maxWidth: .infinity)
-                    .buttonStyle(.borderedProminent)
+                    .filledButton()
+                    .controlSize(.large)
                     .disabled(displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || operation.busy)
+                    .bareListRow()
                     OperationFeedback(status: operation)
                 }
             }
             .themedListBackground(themeManager.theme)
-            .navigationTitle("Join household")
+            .navigationTitle("Join \(household.name)")
+            .navigationBarTitleDisplayMode(.inline)
         }
     }
 }

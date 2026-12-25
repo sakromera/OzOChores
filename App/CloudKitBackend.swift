@@ -1978,7 +1978,7 @@ actor CloudKitBackend: HouseholdBackend {
                 throw AppError.validation("The weekly total changed. Check the latest balance.")
             }
             guard target.isSettledEarly || (target.pendingCount == 0 && target.approvedMinor > 0) else {
-                throw AppError.validation("Resolve all pending submissions and confirm there is a balance to pay.")
+                throw AppError.validation("Review every chore of this week first, and check that there’s something to pay.")
             }
             if markPaidImmediately && target.payoutId != nil {
                 throw AppError.validation("This week is locked for payment. Refresh and confirm the locked payout instead.")
@@ -2502,7 +2502,7 @@ actor CloudKitBackend: HouseholdBackend {
                 throw AppError.validation("This reward week has already been paid.")
             }
             if state == "prepared" || existing["payoutId"] as? String != nil {
-                throw AppError.validation("This reward week is locked while the admin prepares payment.")
+                throw AppError.validation("This week is locked while a parent pays it.")
             }
             record = existing
         } else {

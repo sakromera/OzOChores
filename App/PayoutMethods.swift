@@ -854,8 +854,8 @@ enum PayoutActionBuilder {
                 autoCopyAmountOnLaunch: false,
                 clipboardAmount: copyAmount,
                 copyItems: [],
-                guidance: "\(config.method.displayName) sends \(expectedCurrency) only, while this household tracks rewards in \(household.currency).",
-                secondaryTip: "Edit \(memberName)’s payout method to a \(household.currency)-compatible method, or convert and send manually before confirming.",
+                guidance: "\(config.method.displayName) sends \(expectedCurrency) only, and your family uses \(household.currency).",
+                secondaryTip: "Tap Edit above to choose another way to pay \(memberName), or convert the amount yourself before you record it.",
                 blockingWarning: "Currency mismatch: \(config.method.displayName) only supports \(expectedCurrency), not \(household.currency)."
             )
         }

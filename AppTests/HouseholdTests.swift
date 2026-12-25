@@ -1,5 +1,6 @@
 import Foundation
 import ImageIO
+import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 import XCTest
@@ -310,7 +311,7 @@ final class HouseholdTests: XCTestCase {
         )
         let adminEvents = HouseholdChangeDetector.detect(previous: adminBefore, current: adminAfter)
         XCTAssertEqual(adminEvents.count, 2)
-        XCTAssertTrue(adminEvents.contains { $0.title.contains("Omar submitted Kitchen Cleanup") })
+        XCTAssertTrue(adminEvents.contains { $0.title.contains("Omar sent Kitchen Cleanup") })
         XCTAssertTrue(adminEvents.contains { $0.title.contains("Omar joined Omera") })
 
         // Member receives notifications when chore approved, paid, or new chore added
@@ -393,7 +394,7 @@ final class HouseholdTests: XCTestCase {
         let ownerEvents = HouseholdChangeDetector.detect(previous: ownerBefore, current: ownerAfter)
         XCTAssertEqual(ownerEvents.count, 5)
         XCTAssertTrue(ownerEvents.contains { $0.title == "Mom approved Omar’s Dishes" })
-        XCTAssertTrue(ownerEvents.contains { $0.title == "Mom rejected Omar’s Laundry" && $0.body == "Note: Fold the towels" })
+        XCTAssertTrue(ownerEvents.contains { $0.title == "Mom sent back Omar’s Laundry" && $0.body == "Note: Fold the towels" })
         XCTAssertTrue(ownerEvents.contains { $0.title == "Mom recorded a deduction for Omar" })
         XCTAssertTrue(ownerEvents.contains { $0.title == "Deduction removed for Omar" })
         XCTAssertTrue(ownerEvents.contains { $0.title == "Mom marked Omar’s week paid" })
@@ -626,14 +627,15 @@ final class HouseholdTests: XCTestCase {
 
         // Each admin only sends what they changed, so neither undoes the other
         backend.switchUser(uid: "admin")
-        _ = try await backend.updateHouseholdRules([.maxPhotosPerSide(3), .lateSubmissionDays(1)])
+        _ = try await backend.updateHouseholdRules([.maxPhotosPerSide(3), .lateSubmissionDays(1), .quickFinishMinutes(10)])
         backend.switchUser(uid: "mom")
         let merged = try await backend.updateHouseholdRules([.lateSubmissionDays(nil), .requireRejectionComment(true)]).household.rules
         XCTAssertEqual(merged.maxPhotosPerSide, 3)
+        XCTAssertEqual(merged.quickFinishMinutes, 10)
         XCTAssertNil(merged.lateSubmissionDays)
         XCTAssertTrue(merged.requireRejectionComment)
 
-        for bad: HouseholdRuleChange in [.maxPhotosPerSide(0), .maxPhotosPerSide(5), .photoGapWarningHours(-1), .lateSubmissionDays(-1), .largeRewardMultiplier(1), .weekStartDay(8)] {
+        for bad: HouseholdRuleChange in [.maxPhotosPerSide(0), .maxPhotosPerSide(5), .photoGapWarningHours(-1), .lateSubmissionDays(-1), .largeRewardMultiplier(1), .weekStartDay(8), .quickFinishMinutes(-1), .quickFinishMinutes(61)] {
             do {
                 _ = try await backend.updateHouseholdRules([bad])
                 XCTFail("Expected \(bad) to be refused")
@@ -647,6 +649,7 @@ final class HouseholdTests: XCTestCase {
         XCTAssertEqual(HouseholdRules(json: nil), HouseholdRules())
         XCTAssertEqual(HouseholdRules(json: "not json"), HouseholdRules())
         XCTAssertEqual(HouseholdRules(json: #"{"maxPhotosPerSide":1}"#).photoGapWarningHours, 3)
+        XCTAssertNil(HouseholdRules(json: #"{"maxPhotosPerSide":1}"#).quickFinishMinutes)
         var cached = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(current)) as? [String: Any])
         cached.removeValue(forKey: "rules")
         let decoded = try JSONDecoder().decode(Household.self, from: JSONSerialization.data(withJSONObject: cached))
@@ -820,8 +823,43 @@ final class HouseholdTests: XCTestCase {
         XCTAssertEqual(AppTheme.royalBerry.alternateIconName, "AppIconRoyal")
         XCTAssertEqual(AppTheme.botanicalSage.alternateIconName, "AppIconSage")
         for theme in AppTheme.allCases {
-            XCTAssertEqual(theme.swatches.count, 4)
             XCTAssertFalse(theme.name.isEmpty)
+        }
+    }
+
+    func testTextIsReadableInEveryThemeAndMode() {
+        func luminance(_ color: Color, _ style: UIUserInterfaceStyle) -> Double {
+            var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0
+            UIColor(color).resolvedColor(with: UITraitCollection(userInterfaceStyle: style))
+                .getRed(&red, green: &green, blue: &blue, alpha: nil)
+            return zip([red, green, blue], [0.2126, 0.7152, 0.0722]).reduce(0) { sum, part in
+                let value = Double(part.0)
+                return sum + part.1 * (value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4))
+            }
+        }
+        func assertReadable(_ text: Color, on background: Color, _ style: UIUserInterfaceStyle, _ label: String, line: UInt = #line) {
+            let both = [luminance(text, style), luminance(background, style)].sorted()
+            // The accessibility guideline for normal text.
+            XCTAssertGreaterThanOrEqual((both[1] + 0.05) / (both[0] + 0.05), 4.5, label, line: line)
+        }
+        let card = Color(uiColor: .secondarySystemGroupedBackground)
+        for style in [UIUserInterfaceStyle.light, .dark] {
+            for theme in AppTheme.allCases {
+                let label = "\(theme.name), \(style == .dark ? "dark" : "light")"
+                let canvas = theme.canvas(for: style == .dark ? .dark : .light)
+                for background in [card, canvas] {
+                    assertReadable(theme.accent, on: background, style, "Links in \(label)")
+                    for tone in [Tone.waiting, .good, .bad, .paid] {
+                        assertReadable(tone.color, on: background, style, "\(tone) messages in \(label)")
+                    }
+                }
+                assertReadable(.white, on: theme.fill, style, "Buttons in \(label)")
+                for color in theme.heroColors { assertReadable(theme.onHero, on: color, style, "The top card in \(label)") }
+            }
+            for tone in [Tone.waiting, .good, .bad, .paid] {
+                assertReadable(tone.color, on: tone.background, style, "\(tone) badge")
+            }
+            assertReadable(.white, on: Tone.approveFill, style, "Approve button")
         }
     }
 
@@ -1015,6 +1053,105 @@ final class HouseholdTests: XCTestCase {
         XCTAssertEqual(purged.submissions.first { $0.id == "s1" }?.photosPurged, true)
     }
 
+    @MainActor
+    func testParentsSeeWhatIsWaitingAndEveryoneWithMoneyLeft() async throws {
+        let now = try Date("2026-07-06T12:00:00Z", strategy: .iso8601)
+        let before = makeJPEG(color: .systemIndigo), after = makeJPEG(color: .systemMint)
+        let (backend, approve) = try await makePaidFamily(startingAt: now)
+        backend.addMember(uid: "kid2", displayName: "Maya")
+        _ = try await approve("omars", now)
+        backend.switchUser(uid: "kid2")
+        func send(_ id: String, minute: Double) async throws {
+            let time = now.addingTimeInterval(minute * 60)
+            backend.nowProvider = { time }
+            _ = try await backend.submit(
+                submissionId: id, choreId: "c1", beforeCapturedAt: now.addingTimeInterval(-600), afterCapturedAt: now,
+                expectedMinor: 5000, before: before, after: after
+            )
+        }
+        try await send("first", minute: 1)
+        backend.nowProvider = { now.addingTimeInterval(120) }
+        _ = try await backend.createIncident(incidentDraft("report", at: now))
+        try await send("second", minute: 3)
+
+        backend.switchUser(uid: "admin")
+        let store = ChoresStore(backend: backend)
+        await store.reloadSession()
+        let household = try await backend.refresh().household
+        func isDuplicate(_ id: String) throws -> Bool {
+            store.isPossibleDuplicate(try XCTUnwrap(store.submissions.first { $0.id == id }), household: household)
+        }
+        XCTAssertEqual(store.waiting.map(\.id), ["second", "report", "first"])
+        XCTAssertTrue(try isDuplicate("first"))
+        XCTAssertFalse(try isDuplicate("omars"))
+        try await store.review(submissionId: "second", status: .rejected, revision: 0)
+        XCTAssertEqual(store.waiting.map(\.id), ["report", "first"])
+        XCTAssertFalse(try isDuplicate("first"))
+
+        // Someone who left stays in Pay after the children, with a week that's open until it's paid
+        try await store.removeMember(memberId: "kid1")
+        XCTAssertEqual(store.rewardMembers.map(\.displayName), ["Maya", "Omar"])
+        XCTAssertEqual((store.weeks(of: "kid1") + store.weeks(of: "kid2")).map(\.isUnsettled), [true, true])
+        backend.nowProvider = { now.addingTimeInterval(7 * 86_400) }
+        try await store.oneStepPay(uid: "kid1", week: "2026-07-05", expectedMinor: 5000)
+        XCTAssertEqual(store.weeks(of: "kid1").map(\.isUnsettled), [false])
+    }
+
+    @MainActor
+    func testSentBackChoresStayInViewUntilTheyAreRedone() async throws {
+        let now = try Date("2026-07-06T12:00:00Z", strategy: .iso8601)
+        let before = makeJPEG(color: .systemIndigo), after = makeJPEG(color: .systemMint)
+        let (backend, _) = try await makePaidFamily(startingAt: now)
+        func send(_ id: String, day: Double) async throws {
+            let time = now.addingTimeInterval(day * 86_400)
+            backend.nowProvider = { time }
+            backend.switchUser(uid: "kid1")
+            _ = try await backend.submit(
+                submissionId: id, choreId: "c1", beforeCapturedAt: time.addingTimeInterval(-600), afterCapturedAt: time,
+                expectedMinor: 5000, before: before, after: after
+            )
+        }
+        // An hour after that day's chores were sent
+        func sendBack(_ id: String, day: Double) async throws {
+            backend.nowProvider = { now.addingTimeInterval(day * 86_400 + 3_600) }
+            backend.switchUser(uid: "admin")
+            _ = try await backend.review(submissionId: id, status: .rejected, revision: 0, rejectionReason: "Not yet")
+        }
+        func inView(day: Double) async throws -> [String] {
+            backend.switchUser(uid: "kid1")
+            let store = ChoresStore(backend: backend)
+            await store.reloadSession()
+            return store.sentBackChores(now: now.addingTimeInterval(day * 86_400 + 7_200)).map(\.id)
+        }
+        try await send("monday", day: 0)
+        try await sendBack("monday", day: 0)
+        var ids = try await inView(day: 0)
+        XCTAssertEqual(ids, ["monday"])
+        // Redone, even though it was on another day
+        try await send("tuesday", day: 1)
+        try await send("tuesday-again", day: 1)
+        ids = try await inView(day: 1)
+        XCTAssertEqual(ids, [])
+        // The second one was sent before the first was sent back, so it didn't redo it
+        try await sendBack("tuesday", day: 1)
+        ids = try await inView(day: 7)
+        XCTAssertEqual(ids, ["tuesday"])
+        ids = try await inView(day: 9)
+        XCTAssertEqual(ids, [])
+        backend.switchUser(uid: "admin")
+        _ = try await backend.archiveChore(choreId: "c1")
+        ids = try await inView(day: 2)
+        XCTAssertEqual(ids, [])
+    }
+
+    func testOpenDaysAreNamedInTheFamilysTimeZone() throws {
+        let household = Household(name: "Omera", currency: "USD", digits: 2, timeZone: "Pacific/Auckland", createdAt: .distantPast)
+        // Thursday, Dec 24 in Auckland, but still Wednesday in UTC
+        let now = try Date("2026-12-23T20:00:00Z", strategy: .iso8601)
+        let days = [1, 3].map { now.addingTimeInterval(-$0 * 86_400) }
+        XCTAssertEqual(household.dayNames(days, relativeTo: now), "Yesterday, Mon")
+    }
+
     private func incidentDraft(
         _ id: String, accused: String = "kid1", affected: String? = "kid2", amount: Int = 2000,
         note: String? = "Took my bike", photo: Data? = nil, voice: Data? = nil, at date: Date
@@ -1178,7 +1315,7 @@ final class HouseholdTests: XCTestCase {
         XCTAssertEqual(undone.adHocRewards.filter(\.isReversed).count, 2)
         // Undone before Maya's phone synced, so it's never announced as money she got
         let late = HouseholdChangeDetector.detect(previous: asMember(before), current: asMember(undone))
-        XCTAssertEqual(late.map(\.title), ["Ad-hoc reward reversed"])
+        XCTAssertEqual(late.map(\.title), ["Bonus or deduction reversed"])
     }
 
     func testDebtCarriesIntoLaterWeeksAndEvensOutWhenAnOlderWeekChanges() async throws {
@@ -2289,6 +2426,13 @@ final class HouseholdTests: XCTestCase {
             XCTAssertNil(store.shortTaskFlagText(for: oneMinOff))
             // Reward is never lowered automatically
             XCTAssertEqual(sevenMinCustom10.amountMinor, 500)
+        }
+
+        // Once a parent sets it for the family, it's used instead of what this phone had, and a chore's own setting still wins
+        try await store.updateHouseholdRules([.quickFinishMinutes(8)])
+        await MainActor.run {
+            XCTAssertEqual(store.shortTaskFlagText(for: sevenMinDefault), "Quick · 7 min")
+            XCTAssertNil(store.shortTaskFlagText(for: oneMinOff))
         }
     }
 

@@ -24,19 +24,6 @@ enum ChoreCategory: String, CaseIterable, Identifiable, Sendable {
         case .study: "book.fill"
         }
     }
-
-    var tint: Color {
-        switch self {
-        case .kitchen: .orange
-        case .living: .blue
-        case .bedroom: .indigo
-        case .bathrooms: .mint
-        case .home: .teal
-        case .laundry: .cyan
-        case .petsAndYard: .green
-        case .study: .purple
-        }
-    }
 }
 
 struct ChoreTemplate: Identifiable, Equatable, Sendable {
@@ -89,6 +76,12 @@ struct ChoreTemplate: Identifiable, Equatable, Sendable {
 }
 
 enum ChoreMarketplaceCatalog {
+    /// The room of the idea a chore was made from. Chores people wrote themselves don't have one.
+    static func category(id: String, title: String) -> ChoreCategory? {
+        // Chores saved from an idea have its ID followed by a dash and 12 characters, so they're found even after a rename.
+        all.first { $0.id == id.dropLast(13) || title.isSameChoreName(as: $0.title) }?.category
+    }
+
     static let all: [ChoreTemplate] = [
         // Kitchen
         ChoreTemplate(
@@ -875,20 +868,28 @@ enum ChoreMarketplaceCatalog {
     ]
 }
 
+/// Ready-made chores a parent can add with one tap, or change first.
 struct ChoreMarketplaceView: View {
     @EnvironmentObject private var store: ChoresStore
     @EnvironmentObject private var themeManager: ThemeManager
     @Environment(\.dismiss) private var dismiss
     let household: Household
-    var onViewAll: (() -> Void)? = nil
-    /// When set, tapping a template hands it back with its reward and closes, instead of opening the add form.
+    /// When set, tapping an idea hands it back with its reward and closes, instead of adding it.
     var onSelect: ((ChoreTemplate, Int) -> Void)? = nil
 
     @State private var selectedCategory: ChoreCategory? = nil
     @State private var searchText = ""
-    @State private var customizingTemplate: ChoreTemplate?
-    @State private var creatingCustom = false
-    @State private var settingUp = false
+    @State private var customizing: Customizing?
+    @State private var addingID: String?
+    @State private var operation = OperationStatus()
+
+    /// An idea that's open for changes, with the family's chore if it's already on the list. The chore is kept from the
+    /// tap, so a sync can't turn changing it into adding a second one.
+    private struct Customizing: Identifiable {
+        let template: ChoreTemplate
+        let chore: Chore?
+        var id: String { template.id }
+    }
 
     private var rates: ChoreRates {
         ChoreRates(household: household, answers: store.choreSetup)
@@ -900,10 +901,6 @@ struct ChoreMarketplaceView: View {
             .filter { $0.status == .new }
             .prefix(6)
             .map(\.template)
-    }
-
-    private var existingTitles: Set<String> {
-        Set(store.chores.map { $0.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
     }
 
     private var filteredTemplates: [ChoreTemplate] {
@@ -922,61 +919,26 @@ struct ChoreMarketplaceView: View {
         NavigationStack {
             List {
                 Section {
-                    WrappingChipLayout(horizontalSpacing: 8, verticalSpacing: 8) {
-                        SelectionChip(title: "All", symbol: "square.grid.2x2", selected: selectedCategory == nil) {
-                            selectedCategory = nil
-                        }
-                        ForEach(ChoreCategory.allCases) { category in
-                            SelectionChip(
-                                title: category.rawValue,
-                                symbol: category.symbol,
-                                selected: selectedCategory == category,
-                                tint: category.tint
-                            ) {
-                                selectedCategory = category
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            SelectionChip(title: "All", symbol: "square.grid.2x2", selected: selectedCategory == nil) {
+                                selectedCategory = nil
+                            }
+                            ForEach(ChoreCategory.allCases) { category in
+                                SelectionChip(title: category.rawValue, symbol: category.symbol, selected: selectedCategory == category) {
+                                    selectedCategory = category
+                                }
                             }
                         }
                     }
-                    .padding(.vertical, 2)
-                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                    .listRowBackground(Color.clear)
+                    .bareListRow()
                 }
 
-                if !store.chores.isEmpty && onSelect == nil {
-                    Section {
-                        HStack(spacing: 10) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                            Text("\(store.chores.count) chore\(store.chores.count == 1 ? "" : "s") in \(household.name)’s list")
-                                .font(.subheadline.weight(.medium))
-                            Spacer()
-                            Button("View all") {
-                                dismiss()
-                                onViewAll?()
-                            }
-                                .font(.subheadline.weight(.semibold))
-                                .buttonStyle(.borderless)
-                        }
-                    }
+                if let error = operation.error {
+                    Section { Text(error).font(.footnote).foregroundStyle(Tone.bad.color) }
                 }
 
                 if selectedCategory == nil && searchText.isEmpty {
-                    if onSelect == nil {
-                        Section {
-                            Button {
-                                settingUp = true
-                            } label: {
-                                Label(
-                                    store.choreSetup == nil ? "Get chores picked for your home" : "Update your home and budget",
-                                    systemImage: "wand.and.stars"
-                                )
-                            }
-                        } footer: {
-                            if store.choreSetup == nil {
-                                Text("Answer three quick questions to get a list with rewards.")
-                            }
-                        }
-                    }
                     let suggested = forYourHome
                     if !suggested.isEmpty {
                         Section("For your home") {
@@ -985,153 +947,136 @@ struct ChoreMarketplaceView: View {
                     }
                 }
 
-                if filteredTemplates.isEmpty {
-                    Section {
-                        ContentUnavailableView(
-                            "No matching chores",
-                            systemImage: "magnifyingglass",
-                            description: Text(onSelect == nil
-                                ? "Try another search term or create a custom chore."
-                                : "Try another search term, or cancel and enter the chore yourself.")
-                        )
-                        .listRowBackground(Color.clear)
-                    }
-                } else {
-                    let grouped = Dictionary(grouping: filteredTemplates, by: \.category)
-                    let categories = ChoreCategory.allCases.filter { grouped[$0] != nil }
-                    ForEach(categories) { category in
-                        Section(category.rawValue) {
-                            ForEach(grouped[category] ?? []) { template in
-                                templateRow(template)
-                            }
-                        }
+                let grouped = Dictionary(grouping: filteredTemplates, by: \.category)
+                ForEach(ChoreCategory.allCases.filter { grouped[$0] != nil }) { category in
+                    Section(category.rawValue) {
+                        ForEach(grouped[category] ?? []) { templateRow($0) }
                     }
                 }
             }
             .themedListBackground(themeManager.theme)
-            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search common chores")
-            .navigationTitle("Chore Marketplace")
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search chore ideas")
+            .overlay {
+                if filteredTemplates.isEmpty {
+                    ContentUnavailableView(
+                        "No idea like that",
+                        systemImage: "magnifyingglass",
+                        description: Text("Try another word, or close this and write your own chore.")
+                    )
+                }
+            }
+            .navigationTitle("Chore ideas")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(onSelect == nil ? "Done" : "Cancel") { dismiss() }
                 }
-                if onSelect == nil {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("Custom", systemImage: "plus") {
-                            creatingCustom = true
-                        }
-                    }
-                }
             }
-            .sheet(item: $customizingTemplate) { template in
+            .sheet(item: $customizing) { idea in
                 NavigationStack {
-                    ChoreEditor(household: household, chore: nil, template: template, templateMinor: rates[template.effort])
+                    ChoreEditor(household: household, chore: idea.chore, template: idea.template, templateMinor: rates[idea.template.effort])
                 }
             }
-            .sheet(isPresented: $settingUp) {
-                ChoreSetupView(household: household, answers: store.choreSetup)
-            }
-            .sheet(isPresented: $creatingCustom) {
-                NavigationStack {
-                    ChoreEditor(household: household, chore: nil, offersMarketplace: false)
-                }
-            }
+        }
+    }
+
+    private func existing(_ template: ChoreTemplate) -> Chore? {
+        (store.chores + store.archivedChores).first {
+            $0.id == template.choreID(in: household) || $0.title.isSameChoreName(as: template.title)
         }
     }
 
     private func templateRow(_ template: ChoreTemplate) -> some View {
         let suggested = rates[template.effort]
-        let alreadyAdded = existingTitles.contains(template.title.lowercased())
-
-        return Button {
-            if let onSelect {
-                onSelect(template, suggested)
-                dismiss()
-            } else {
-                customizingTemplate = template
-            }
-        } label: {
-            HStack(alignment: .top, spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(template.category.tint.opacity(0.14))
-                        .frame(width: 36, height: 36)
-                    Image(systemName: template.category.symbol)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(template.category.tint)
+        let existing = existing(template)
+        let isArchived = onSelect == nil && existing?.active == false
+        return HStack(spacing: 12) {
+            Button {
+                if let onSelect {
+                    onSelect(template, suggested)
+                    dismiss()
+                } else if isArchived {
+                    add(template, paying: suggested, archived: existing)
+                } else {
+                    customizing = Customizing(template: template, chore: existing)
                 }
-                .padding(.top, 2)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(template.title)
-                            .font(.body.weight(.medium))
-                            .foregroundStyle(.primary)
-                        Spacer(minLength: 4)
-                        Text(household.money(suggested))
-                            .font(.subheadline.weight(.semibold))
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .foregroundStyle(.tint)
-                    }
-                    Text(template.instructions)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                    HStack(spacing: 8) {
-                        if let limit = template.dailyLimit {
-                            HStack(spacing: 3) {
-                                Image(systemName: "repeat")
-                                Text("Max \(limit)/day · \(template.dailyLimitScope.shortLabel)").lineLimit(1)
-                            }
-                            .font(.caption2)
+            } label: {
+                SplitRow {
+                    IconTile(symbol: template.category.symbol)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(template.title).font(.body.weight(.semibold))
+                        Text(isArchived ? "Archived. Adding it brings it back as it was." : template.instructions)
+                            .font(.caption)
                             .foregroundStyle(.secondary)
-                        }
-                        if alreadyAdded {
-                            Text("In your chores")
-                                .font(.caption2.weight(.semibold))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Color.green.opacity(0.15), in: Capsule())
-                                .foregroundStyle(.green)
-                        } else {
-                            Text(onSelect == nil ? "Tap to customize & add" : "Tap to use")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.tint)
-                        }
+                            .lineLimit(2)
                     }
+                } trailing: {
+                    // The form gets the suggested reward. In the list, it's what the family's own chore pays.
+                    Text(household.money(onSelect == nil ? existing?.amountMinor ?? suggested : suggested))
+                        .font(.subheadline.weight(.semibold))
+                        .monospacedDigit()
+                        .fixedSize()
                 }
             }
-            .padding(.vertical, 2)
+            .buttonStyle(.plain)
+            .disabled(isArchived && operation.busy)
+            .accessibilityHint(
+                onSelect != nil ? "Fills in the form"
+                    : isArchived ? "Brings it back"
+                    : existing == nil ? "Lets you change it before adding" : "Opens it for changes"
+            )
+
+            if addingID == template.id {
+                ProgressView()
+            } else if existing?.active == true {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.title2)
+                    .foregroundStyle(Tone.good.color)
+                    .accessibilityLabel("Already in your chores")
+            } else if onSelect == nil {
+                Button { add(template, paying: suggested, archived: existing) } label: {
+                    Image(systemName: "plus.circle.fill").font(.title2)
+                }
+                .buttonStyle(.borderless)
+                .disabled(operation.busy)
+                .accessibilityLabel("Add \(template.title)")
+            }
         }
-        .buttonStyle(.plain)
+    }
+
+    private func add(_ template: ChoreTemplate, paying minor: Int, archived: Chore?) {
+        addingID = template.id
+        operation.run {
+            defer { addingID = nil }
+            if let archived {
+                try await store.restoreChore(choreId: archived.id)
+            } else {
+                try await store.addChores([template.chore(in: household, paying: minor)], to: household)
+            }
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        }
     }
 }
 
 struct SelectionChip: View {
+    @EnvironmentObject private var themeManager: ThemeManager
     let title: String
     let symbol: String
     let selected: Bool
-    var tint: Color = .accentColor
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: symbol)
-                    .font(.caption.weight(.semibold))
                 Text(title)
-                    .font(.caption.weight(.semibold))
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            .font(.footnote.weight(.semibold))
             .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(selected ? tint : Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+            .padding(.vertical, 8)
+            .background(selected ? themeManager.theme.fill : Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
             .foregroundStyle(selected ? .white : .primary)
         }
         .buttonStyle(.plain)

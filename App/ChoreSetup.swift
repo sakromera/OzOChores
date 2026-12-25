@@ -212,6 +212,18 @@ extension ChoreTemplate {
         let key = "\(household.adminUid)|\(Int(household.createdAt.timeIntervalSince1970.rounded()))"
         return "\(id)-\(DomainValidation.sha256Hex(Data(key.utf8)).prefix(12))"
     }
+
+    func chore(in household: Household, paying minor: Int) -> Chore {
+        Chore(
+            id: choreID(in: household),
+            title: title,
+            amountMinor: minor,
+            active: true,
+            details: instructions,
+            dailyLimit: dailyLimit,
+            dailyLimitScope: dailyLimitScope
+        )
+    }
 }
 
 struct ChoreSuggestion: Identifiable, Equatable {

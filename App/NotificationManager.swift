@@ -230,15 +230,15 @@ enum HouseholdChangeDetector {
                             appendEvent(
                                 id: "admin-sub-edit-\(sub.id)-\(sub.revision)",
                                 title: "\(memberName(sub.uid)) updated \(sub.title)",
-                                body: "Completion time was updated and is awaiting review.",
+                                body: "The time changed. It’s waiting for you.",
                                 route: .submission(id: sub.id)
                             )
                         }
                     } else {
                         appendEvent(
                             id: "admin-sub-new-\(sub.id)",
-                            title: "\(memberName(sub.uid)) submitted \(sub.title)",
-                            body: "Reward: \(household.money(sub.amountMinor)). Tap to review Before & After photos.",
+                            title: "\(memberName(sub.uid)) sent \(sub.title)",
+                            body: "It pays \(household.money(sub.amountMinor)). Tap to see the photos.",
                             route: .submission(id: sub.id)
                         )
                     }
@@ -268,9 +268,9 @@ enum HouseholdChangeDetector {
                     )
                 } else if sub.status == .rejected && old?.status != .rejected && sub.reviewedByUid != me {
                     let actor = sub.reviewedByUid.flatMap { nameByID[$0] }
-                    let title = actor.map { "\($0) rejected \(memberName(sub.uid))’s \(sub.title)" }
-                        ?? "\(memberName(sub.uid))’s \(sub.title) was rejected"
-                    let detail = sub.displayComment.map { "Note: \($0)" } ?? "Marked for another look."
+                    let title = actor.map { "\($0) sent back \(memberName(sub.uid))’s \(sub.title)" }
+                        ?? "\(memberName(sub.uid))’s \(sub.title) was sent back"
+                    let detail = sub.displayComment.map { "Note: \($0)" } ?? "They can fix it and send it again."
                     appendEvent(
                         id: "admin-sub-rejected-\(sub.id)-\(sub.revision)",
                         title: title,
@@ -323,7 +323,7 @@ enum HouseholdChangeDetector {
                             : "\(reward.reason) (\(household.signedMoney(reward.amountMinor))) was reversed."
                         appendEvent(
                             id: "admin-adhoc-reversed-\(reward.id)",
-                            title: "Ad-hoc reward reversed for \(memberName(reward.uid))",
+                            title: "Bonus or deduction reversed for \(memberName(reward.uid))",
                             body: detail,
                             route: reward.incidentId.map { .incident(id: $0) } ?? .rewardWeek(memberUID: reward.uid, weekKey: reward.week)
                         )
@@ -346,8 +346,8 @@ enum HouseholdChangeDetector {
                     )
                 } else if reward.isReversed && old?.isReversed != true && reward.reversedByUid != me {
                     let actor = reward.reversedByUid.flatMap { nameByID[$0] }
-                    let title = actor.map { "\($0) reversed an ad-hoc reward for \(memberName(reward.uid))" }
-                        ?? "Ad-hoc reward reversed for \(memberName(reward.uid))"
+                    let title = actor.map { "\($0) reversed a bonus or deduction for \(memberName(reward.uid))" }
+                        ?? "Bonus or deduction reversed for \(memberName(reward.uid))"
                     let detail = (reward.reversalReason?.isEmpty == false)
                         ? "\(household.signedMoney(-reward.amountMinor)) · \(reward.reversalReason!)"
                         : "\(household.signedMoney(-reward.amountMinor)) · \(reward.reason)"
@@ -382,7 +382,7 @@ enum HouseholdChangeDetector {
                     appendEvent(
                         id: "admin-member-join-\(person.id)",
                         title: "\(person.displayName) joined \(household.name)",
-                        body: "They can now choose chores and submit proof photos.",
+                        body: "They can now do chores and earn rewards.",
                         route: .settings
                     )
                 }
@@ -416,11 +416,11 @@ enum HouseholdChangeDetector {
                     if let comment = sub.displayComment {
                         detail = "Note: \(comment)"
                     } else {
-                        detail = "Tap Activity to view details or submit again."
+                        detail = "Tap to see it and try again."
                     }
                     appendEvent(
                         id: "member-sub-rejected-\(sub.id)-\(sub.revision)",
-                        title: "\(sub.title) needs another look",
+                        title: "\(sub.title) was sent back",
                         body: detail,
                         route: .submission(id: sub.id)
                     )
@@ -480,7 +480,7 @@ enum HouseholdChangeDetector {
                         : "\(reward.reason) (\(household.signedMoney(reward.amountMinor))) was granted and reversed."
                     appendEvent(
                         id: "member-adhoc-reversed-\(reward.id)",
-                        title: "Ad-hoc reward reversed",
+                        title: "Bonus or deduction reversed",
                         body: detail,
                         route: reward.incidentId.map { .incident(id: $0) } ?? .rewardWeek(memberUID: me, weekKey: reward.week)
                     )
@@ -569,17 +569,17 @@ enum HouseholdChangeDetector {
         switch incident.status {
         case .pending:
             if isAdmin { return ("\(affected) reported \(accused)", "\(category) · about \(amount). Tap to review.") }
-            return isAccused ? ("\(affected) reported you", "\(category) · about \(amount). An admin will decide.") : nil
+            return isAccused ? ("\(affected) reported you", "\(category) · about \(amount). A parent will decide.") : nil
         case .approved:
             if isAdmin { return ("\(amount) moved from \(accused) to \(affected)", "\(category)\(note)") }
             return isAccused
                 ? ("\(amount) went to \(affected)", "\(category)\(note)")
                 : ("You got \(amount) from \(accused)", "\(category)\(note)")
         case .rejected:
-            if isAdmin { return ("\(affected)’s report about \(accused) was rejected", "\(category)\(note)") }
+            if isAdmin { return ("\(affected)’s report about \(accused) was declined", "\(category)\(note)") }
             return isAccused
-                ? ("\(affected)’s report about you was rejected", "No money was moved. \(category)\(note)")
-                : ("Your report about \(accused) was rejected", "No money was moved. \(category)\(note)")
+                ? ("\(affected)’s report about you was declined", "No money was moved. \(category)\(note)")
+                : ("Your report about \(accused) was declined", "No money was moved. \(category)\(note)")
         }
     }
 }

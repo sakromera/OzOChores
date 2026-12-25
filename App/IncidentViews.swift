@@ -148,7 +148,7 @@ private struct VoicePlaybackButton: View {
     }
 }
 
-/// The one place an admin adds a bonus or takes money away, and where a member reports another member.
+/// The one place a parent adds a bonus or takes money away, and where a child tells a parent about another one.
 struct AdjustmentForm: View {
     @EnvironmentObject private var store: ChoresStore
     @EnvironmentObject private var themeManager: ThemeManager
@@ -196,7 +196,7 @@ struct AdjustmentForm: View {
     private var missing: String? {
         let eligible = Set(store.earningMembers.map(\.id))
         func isBlank(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        if !eligible.contains(memberUID) { return isBonus ? "Choose who gets the bonus." : "Choose who misbehaved." }
+        if !eligible.contains(memberUID) { return !isAdmin ? "Choose who it’s about." : isBonus ? "Choose who gets the bonus." : "Choose who loses the money." }
         if let other, !eligible.contains(other) || other == memberUID {
             return isBonus ? "Choose who the money comes from." : "Choose who gets the money."
         }
@@ -211,10 +211,10 @@ struct AdjustmentForm: View {
         return nil
     }
 
-    private var title: String { isAdmin ? "Bonus or deduction" : "Report misbehavior" }
+    private var title: String { isAdmin ? "Bonus or deduction" : "Tell a parent" }
 
     private var submitTitle: String {
-        guard isAdmin else { return "Send report" }
+        guard isAdmin else { return "Send to a parent" }
         let amount = amountMinor.map { " \(household.money($0))" } ?? ""
         guard let other else { return isBonus ? "Add\(amount) bonus" : "Deduct\(amount)" }
         return "Move\(amount) to \(store.name(for: isBonus ? memberUID : other))"
@@ -293,7 +293,7 @@ struct AdjustmentForm: View {
                 }
                 .pickerStyle(.segmented)
             }
-            Picker(isAdmin ? "Member" : "Who misbehaved?", selection: $memberUID) {
+            Picker(!isAdmin ? "Who is it about?" : isBonus ? "For" : "From", selection: $memberUID) {
                 Text("Choose").tag("")
                 ForEach(store.earningMembers.filter { isAdmin || $0.id != store.uid }) { Text($0.displayName).tag($0.id) }
             }
@@ -337,41 +337,28 @@ struct AdjustmentForm: View {
         Section {
             HStack {
                 Text(household.currency).foregroundStyle(.secondary)
-                TextField(isAdmin ? "Amount" : "Estimated amount", text: $amount)
+                TextField("Amount", text: $amount)
                     .keyboardType(.decimalPad)
             }
             chips(household.quickAmountMajors.map { "\($0) \(household.currency)" }, selected: { "\(amount) \(household.currency)" == $0 }) {
                 amount = String($0.prefix { $0 != " " })
             }
         } header: {
-            Text(isAdmin ? "Amount" : "What should it cost?")
+            Text(isAdmin ? "Amount" : "How much would make it right?")
         } footer: {
-            if !isAdmin {
-                Text("An admin decides the final amount. If it’s approved, the money moves to you. The person you report can see this right away, including the note, voice note and photo.")
-            }
+            if !isAdmin { Text("A parent decides the amount. If they approve it, the money moves to you.") }
         }
     }
 
     private var impactSection: some View {
         Section {
-            ForEach(changes, id: \.uid) { uid, change in
-                let now = store.balance(of: uid, week: week, adding: 0)
-                let after = store.balance(of: uid, week: week, adding: change)
-                LabeledContent(store.name(for: uid)) {
-                    Text("\(household.money(now)) → \(Text(household.money(after)).bold().foregroundStyle(after < 0 ? .red : .primary))")
-                }
-                if after < 0 {
-                    Text("\(store.name(for: uid)) will owe \(household.money(-after)). It comes out of what they earn next.")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-            }
+            BalanceRows(household: household, changes: changes, week: week)
         } header: {
             Text("Balance, \(household.weekRangeLabel(for: week))")
         } footer: {
             let shown = isBonus ? "" : ", including the note, voice note and photo"
-            Text((other == nil ? "" : "Money between two members always counts in the current week. ")
-                + (other == nil ? "\(store.name(for: memberUID)) can see this" : "Both members can see this") + "\(shown).")
+            Text((other == nil ? "" : "Money between two children always counts in the current week. ")
+                + (other == nil ? "\(store.name(for: memberUID)) can see this" : "Both of them can see this") + "\(shown).")
         }
     }
 
@@ -394,7 +381,7 @@ struct AdjustmentForm: View {
                     Task { await voice.record() }
                 }
             }
-            if let error = voice.error { Text(error).font(.caption).foregroundStyle(.red) }
+            if let error = voice.error { Text(error).font(.caption).foregroundStyle(Tone.bad.color) }
         }
     }
 
@@ -425,7 +412,7 @@ struct AdjustmentForm: View {
                 }
             }
             if loadingPhoto { ProgressView() }
-            if let photoError { Text(photoError).font(.caption).foregroundStyle(.red) }
+            if let photoError { Text(photoError).font(.caption).foregroundStyle(Tone.bad.color) }
         }
     }
 
@@ -438,12 +425,16 @@ struct AdjustmentForm: View {
                     .padding(.vertical, 4)
             }
             .buttonStyle(.borderedProminent)
-            .tint(isAdmin ? (isBonus ? .green : .red) : nil)
+            .tint(isAdmin ? (isBonus ? Tone.approveFill : Color(hex: 0xB3261E)) : themeManager.theme.fill)
             .disabled(missing != nil || operation.busy || loadingPhoto)
-            .listRowInsets(EdgeInsets())
-            .listRowBackground(Color.clear)
+            .bareListRow()
         } footer: {
-            if let missing { Label(missing, systemImage: "info.circle") }
+            VStack(alignment: .leading, spacing: 6) {
+                if let missing { Label(missing, systemImage: "info.circle") }
+                if !isAdmin {
+                    Text("\(memberUID.isEmpty ? "The person it’s about" : store.name(for: memberUID)) can see this right away, including your note, voice note and photo.")
+                }
+            }
         }
     }
 
@@ -538,92 +529,76 @@ struct AdjustmentForm: View {
     }
 }
 
+/// What each person's balance is now, and what a change would leave.
+struct BalanceRows: View {
+    @EnvironmentObject private var store: ChoresStore
+    let household: Household
+    let changes: [(uid: String, change: Int)]
+    let week: String
+
+    var body: some View {
+        ForEach(changes, id: \.uid) { uid, change in
+            let now = store.balance(of: uid, week: week, adding: 0)
+            let after = store.balance(of: uid, week: week, adding: change)
+            LabeledContent(store.name(for: uid)) {
+                Text("\(household.money(now)) → \(Text(household.money(after)).bold().foregroundStyle(after < 0 ? Tone.bad.color : .primary))")
+            }
+            if after < 0 {
+                Text("\(store.name(for: uid)) will owe \(household.money(-after)). It comes out of what they earn next.")
+                    .font(.caption)
+                    .foregroundStyle(Tone.waiting.color)
+            }
+        }
+    }
+}
+
 struct IncidentRow: View {
     @EnvironmentObject private var store: ChoresStore
     let household: Household
     let incident: Incident
 
     var body: some View {
-        let state = IncidentState(incident, transfer: store.transfer(for: incident))
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Label(incident.category.title, systemImage: "exclamationmark.bubble.fill")
-                    .font(.body.weight(.medium))
-                Spacer()
-                Text(household.money(incident.amountMinor))
-                    .font(.subheadline.weight(.semibold))
-                    .monospacedDigit()
-                    .strikethrough(state.isUndone)
-                    .fixedSize()
-            }
-            HStack(spacing: 6) {
-                Text(([incident.accusedUid] + [incident.affectedUid].compactMap { $0 }).map(store.name).joined(separator: " → "))
-                    .lineLimit(2)
-                if incident.voiceSeconds != nil { Image(systemName: "waveform").accessibilityLabel("Has a voice note") }
-                if incident.hasPhoto { Image(systemName: "photo").accessibilityLabel("Has a photo") }
-                Spacer()
-                Text(state.title)
-                    .fontWeight(.semibold)
-                    .fixedSize()
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(state.color.opacity(0.15), in: Capsule())
-                    .foregroundStyle(state.color)
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
+        let state = IncidentState(incident, transfer: store.transfer(for: incident), forParent: store.isParent)
+        let extras = [incident.voiceSeconds != nil ? "voice note" : nil, incident.hasPhoto ? "photo" : nil].compactMap { $0 }
+        LedgerRow(
+            title: store.headline(for: incident),
+            caption: ([incident.category.title] + extras).joined(separator: " · "),
+            amount: household.money(incident.amountMinor),
+            isStruck: state.isUndone
+        ) {
+            IconTile(symbol: "exclamationmark.bubble.fill")
+        } chips: {
+            StatusChip(state.title, state.tone, symbol: state.symbol)
         }
-        .padding(.vertical, 2)
+    }
+}
+
+extension ChoresStore {
+    /// "Maya reported Alex", or "Deduction for Alex" when a parent recorded it.
+    func headline(for incident: Incident) -> String {
+        func name(_ uid: String) -> String { uid == self.uid ? "you" : self.name(for: uid) }
+        guard !incident.wasRecordedByAdmin, let reporter = incident.affectedUid else {
+            return "Deduction for \(name(incident.accusedUid))"
+        }
+        let subject = name(reporter)
+        return "\(subject.prefix(1).uppercased())\(subject.dropFirst()) reported \(name(incident.accusedUid))"
     }
 }
 
 private struct IncidentState {
     let title: String
-    let color: Color
+    let tone: Tone
+    var symbol: String?
     let isUndone: Bool
 
-    init(_ incident: Incident, transfer: AdHocReward?) {
+    init(_ incident: Incident, transfer: AdHocReward?, forParent: Bool) {
         isUndone = incident.status == .rejected || transfer?.isReversed == true
         switch incident.status {
-        case .approved where transfer?.isReversed == true: (title, color) = ("Undone", .secondary)
-        case .approved: (title, color) = (incident.wasRecordedByAdmin ? "Recorded" : "Approved", .green)
-        case .pending: (title, color) = ("Pending", .orange)
-        case .rejected: (title, color) = ("Rejected", .red)
-        }
-    }
-}
-
-/// The misbehavior section on both Home screens.
-struct IncidentSection: View {
-    @EnvironmentObject private var store: ChoresStore
-    let household: Household
-    let isAdmin: Bool
-    /// Members report from here. Admins use Bonus / Deduction instead.
-    var onReport: (() -> Void)?
-
-    var body: some View {
-        // Admins already see pending reports under Needs review.
-        let recent = store.misbehaviors.filter { !isAdmin || $0.status != .pending }
-        let onReport = store.earningMembers.count > 1 ? onReport : nil
-        if onReport != nil || !recent.isEmpty {
-            Section("Misbehavior") {
-                if let onReport {
-                    Button("Report misbehavior", systemImage: "exclamationmark.bubble", action: onReport)
-                }
-                ForEach(recent.prefix(3)) { incident in
-                    NavigationLink {
-                        IncidentDetails(household: household, incidentID: incident.id)
-                    } label: {
-                        IncidentRow(household: household, incident: incident)
-                    }
-                }
-                if recent.count > 3 {
-                    NavigationLink("See all \(store.misbehaviors.count) reports") {
-                        IncidentList(household: household)
-                    }
-                    .font(.subheadline.weight(.medium))
-                }
-            }
+        case .approved where transfer?.isReversed == true: (title, tone) = ("Undone", .neutral)
+        case .approved: (title, tone) = (incident.wasRecordedByAdmin ? "Recorded" : "Approved", .good)
+        case .pending: (title, tone) = (incident.status.title(forParent: forParent), .waiting)
+        // Unlike a chore, there's nothing to fix and send again.
+        case .rejected: (title, tone, symbol) = ("Declined", .neutral, "xmark")
         }
     }
 }
@@ -643,7 +618,7 @@ struct IncidentList: View {
         }
         .themedListBackground(themeManager.theme)
         .refreshable { await store.refresh() }
-        .navigationTitle("Misbehavior")
+        .navigationTitle("Past reports")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -653,6 +628,10 @@ struct IncidentDetails: View {
     @EnvironmentObject private var themeManager: ThemeManager
     let household: Household
     let incidentID: String
+    /// Shown instead of what kind of page this is.
+    var title: String?
+    /// Called once a parent has decided. Without it, the page stays open with the result.
+    var onDecided: () -> Void = {}
     @State private var evidence: IncidentEvidence?
     @State private var evidenceError: String?
     @State private var evidenceAttempt = 0
@@ -663,15 +642,16 @@ struct IncidentDetails: View {
     @State private var confirmingUndo = false
     @State private var searched = false
     @State private var operation = OperationStatus()
+    @FocusState private var typing: Bool
 
-    private var isAdmin: Bool {
-        store.isOwner || store.uid.flatMap { store.memberRecord(for: $0) }?.isAdmin == true
-    }
+    private var isAdmin: Bool { store.isParent }
 
     var body: some View {
+        let incident = store.incidents.first { $0.id == incidentID }
+        let canDecide = isAdmin && incident?.status == .pending
         Group {
-            if let incident = store.incidents.first(where: { $0.id == incidentID }) {
-                form(incident)
+            if let incident {
+                form(incident, canDecide: canDecide)
             } else if searched {
                 ContentUnavailableView(
                     "Report unavailable",
@@ -688,30 +668,38 @@ struct IncidentDetails: View {
             }
         }
         .themedListBackground(themeManager.theme)
-        .navigationTitle(store.incidents.first { $0.id == incidentID }?.category == .bonus ? "Bonus" : "Misbehavior")
+        .hidesTabs(canDecide)
+        .navigationTitle(title ?? (incident?.category == .bonus ? "Bonus" : "Report"))
         .navigationBarTitleDisplayMode(.inline)
     }
 
     @ViewBuilder
-    private func form(_ incident: Incident) -> some View {
+    private func form(_ incident: Incident, canDecide: Bool) -> some View {
         let accused = store.name(for: incident.accusedUid)
         let affected = incident.affectedUid.map(store.name)
         let transfer = store.transfer(for: incident)
-        let state = IncidentState(incident, transfer: transfer)
+        let state = IncidentState(incident, transfer: transfer, forParent: isAdmin)
+        let finalMinor = try? household.minorUnits(amount)
         let commentRequired = household.rules.requireRejectionComment
         let isBonus = incident.category == .bonus
 
         Form {
             Section {
-                LabeledContent("Status") { Text(state.title).foregroundStyle(state.color).bold() }
-                LabeledContent(isBonus ? "What for" : "What happened", value: isBonus ? incident.note ?? "" : incident.category.title)
-                LabeledContent(isBonus ? "Money from" : "Misbehaved", value: accused)
-                if let affected, !isBonus {
-                    LabeledContent(incident.wasRecordedByAdmin ? "Affected" : "Reported by", value: affected)
+                if !isBonus { Text(store.headline(for: incident)).font(.headline) }
+                LabeledContent("Status") { StatusChip(state.title, state.tone, symbol: state.symbol) }
+                if !isAdmin && incident.status == .pending {
+                    Text("No money has changed yet. A parent will decide.").foregroundStyle(.secondary)
                 }
-                LabeledContent("When", value: household.completionTime(incident.occurredAt))
+                LabeledContent(isBonus ? "What for" : "What happened", value: isBonus ? incident.note ?? "" : incident.category.title)
+                // The headline already says who reported whom.
+                if isBonus {
+                    LabeledContent("Money from", value: accused)
+                } else if let affected, incident.wasRecordedByAdmin {
+                    LabeledContent("Money to", value: affected)
+                }
+                LabeledContent("When", value: household.relativeCompletionTime(incident.occurredAt))
                 if !incident.wasRecordedByAdmin {
-                    LabeledContent("Estimated amount", value: household.money(incident.estimatedMinor))
+                    LabeledContent("Suggested amount", value: household.money(incident.estimatedMinor))
                 }
                 if let finalMinor = incident.finalMinor {
                     LabeledContent(affected.map { "Moved to \($0)" } ?? "Moved to the family") {
@@ -722,7 +710,7 @@ struct IncidentDetails: View {
                     LabeledContent(incident.wasRecordedByAdmin ? "Recorded by" : "Decided by", value: store.name(for: reviewer))
                 }
                 if let comment = incident.adminComment {
-                    LabeledContent("Admin’s comment", value: comment)
+                    LabeledContent("Parent’s note", value: comment)
                 }
                 if let reason = transfer?.reversalReason {
                     LabeledContent("Undone because", value: reason)
@@ -737,46 +725,30 @@ struct IncidentDetails: View {
                 evidenceSection(incident)
             }
 
-            if isAdmin, incident.status == .pending {
+            if canDecide {
                 Section {
                     HStack {
                         Text(household.currency).foregroundStyle(.secondary)
-                        TextField("Final amount", text: $amount).keyboardType(.decimalPad)
+                        TextField("Amount", text: $amount).keyboardType(.decimalPad).focused($typing)
                     }
                     TextField(
-                        commentRequired ? "Comment (needed to reject)" : "Comment (optional)",
+                        commentRequired ? "Note (needed to decline)" : "Note (optional)",
                         text: $comment,
                         axis: .vertical
                     )
                     .lineLimit(2...5)
-                    if let current = store.weeks.first(where: {
-                        $0.uid == incident.accusedUid && $0.week == household.week(containing: Date())
-                    })?.balanceMinor ?? Optional(0), let final = try? household.minorUnits(amount), final > current {
-                        Text("\(accused) has \(household.money(current)) this week, so this leaves them at \(household.money(current - final)).")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
+                    .focused($typing)
+                    if let finalMinor {
+                        BalanceRows(
+                            household: household,
+                            changes: [(incident.accusedUid, -finalMinor)] + (incident.affectedUid.map { [($0, finalMinor)] } ?? []),
+                            week: household.week(containing: Date())
+                        )
                     }
                 } header: {
                     Text("Your decision")
                 } footer: {
-                    Text("Approving takes this amount from \(accused) and gives it to \(affected ?? "the family"), in this week’s rewards.")
-                }
-
-                Section {
-                    let final = try? household.minorUnits(amount)
-                    Button {
-                        decide(final)
-                    } label: {
-                        Text(final.map { "Approve and move \(household.money($0))" } ?? "Approve")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 4)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(final == nil || operation.busy)
-                    Button("Reject", role: .destructive) { decide(nil) }
-                        .frame(maxWidth: .infinity)
-                        .disabled(operation.busy || (commentRequired && comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                    Text("If you approve, the amount moves from \(accused) to \(affected ?? "the family") in this week’s balance.")
                 }
             }
 
@@ -804,6 +776,23 @@ struct IncidentDetails: View {
             OperationFeedback(status: operation)
         }
         .keyboardDoneToolbar()
+        .safeAreaInset(edge: .bottom) {
+            // The keyboard's own Done button would cover them.
+            if canDecide && !typing {
+                DecisionButtons(
+                    declineTitle: "Decline",
+                    approveTitle: finalMinor.map { "Approve \(household.money($0))" } ?? "Approve",
+                    canDecline: !operation.busy && !(commentRequired && comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty),
+                    canApprove: !operation.busy && finalMinor != nil,
+                    decline: { decide(nil) },
+                    approve: { decide(finalMinor) }
+                )
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(.bar)
+                .overlay(alignment: .top) { Divider() }
+            }
+        }
         .onAppear {
             if amount.isEmpty { amount = household.amountText(incident.estimatedMinor) }
         }
@@ -815,7 +804,7 @@ struct IncidentDetails: View {
         Section("Proof") {
             if let evidence {
                 if evidence.voice != nil { VoicePlaybackButton(voice: voice) }
-                if let error = voice.error { Text(error).font(.caption).foregroundStyle(.red) }
+                if let error = voice.error { Text(error).font(.caption).foregroundStyle(Tone.bad.color) }
                 if let image = evidence.photo.flatMap(UIImage.init) {
                     Button { showingPhoto = true } label: {
                         Image(uiImage: image)
@@ -831,13 +820,13 @@ struct IncidentDetails: View {
                             .background(Color.black)
                             .overlay(alignment: .topTrailing) {
                                 Button("Done") { showingPhoto = false }
-                                    .buttonStyle(.borderedProminent)
+                                    .filledButton()
                                     .padding()
                             }
                     }
                 }
             } else if let evidenceError {
-                Text(evidenceError).foregroundStyle(.red)
+                Text(evidenceError).foregroundStyle(Tone.bad.color)
                 Button("Try again") {
                     self.evidenceError = nil
                     evidenceAttempt += 1
@@ -861,6 +850,8 @@ struct IncidentDetails: View {
     private func decide(_ approvedMinor: Int?) {
         operation.run {
             try await store.reviewIncident(incidentId: incidentID, approvedMinor: approvedMinor, comment: comment)
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            onDecided()
         }
     }
 }

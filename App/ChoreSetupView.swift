@@ -83,7 +83,7 @@ struct ChoreSetupView: View {
                 .font(.headline)
                 .frame(maxWidth: .infinity)
         }
-        .buttonStyle(.borderedProminent)
+        .filledButton()
         .controlSize(.large)
         .disabled(!enabled)
         .frame(maxWidth: 520)
@@ -94,6 +94,13 @@ struct ChoreSetupView: View {
     }
 
     // MARK: - Questions
+
+    private func stepHeader(_ step: Int, _ title: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Question \(step) of 3").font(.caption.weight(.semibold)).foregroundStyle(.tint)
+            Text(title)
+        }
+    }
 
     private var agesStep: some View {
         List {
@@ -116,7 +123,7 @@ struct ChoreSetupView: View {
                     .accessibilityAddTraits(isOn ? .isSelected : [])
                 }
             } header: {
-                Text("How old are the kids doing chores?")
+                stepHeader(1, "How old are the kids doing chores?")
             } footer: {
                 Text("Pick every age that fits, so chores that are too hard stay off the list. Your answers stay on this device.")
             }
@@ -132,7 +139,7 @@ struct ChoreSetupView: View {
     private var homeStep: some View {
         List {
             ForEach(HomeFeature.Group.allCases) { group in
-                Section(group.rawValue) {
+                Section {
                     WrappingChipLayout {
                         ForEach(group.features) { feature in
                             SelectionChip(
@@ -144,8 +151,9 @@ struct ChoreSetupView: View {
                             }
                         }
                     }
-                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                    .listRowBackground(Color.clear)
+                    .bareListRow()
+                } header: {
+                    if group == HomeFeature.Group.allCases.first { stepHeader(2, group.rawValue) } else { Text(group.rawValue) }
                 }
             }
         }
@@ -166,7 +174,7 @@ struct ChoreSetupView: View {
             Section {
                 amountField("Budget (optional)", text: $budgetText)
             } header: {
-                Text("Weekly budget per child")
+                stepHeader(3, "Weekly budget per child")
             } footer: {
                 Text("Roughly what one child could earn in a week. It sets what chores pay and isn’t a limit.")
             }
@@ -183,7 +191,7 @@ struct ChoreSetupView: View {
                 Section {
                     Label(error.localizedDescription, systemImage: "exclamationmark.triangle")
                         .font(.footnote)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(Tone.bad.color)
                 }
             } else if let current, hasRates {
                 let rates = ChoreRates(household: household, answers: current)
@@ -359,20 +367,10 @@ struct ChoreSetupView: View {
         }
     }
 
-    /// The answers also set the Marketplace's suggestions and rewards, so they're worth saving on their own.
+    /// The answers also set the suggestions and rewards in Chore ideas, so they're worth saving on their own.
     private func finish(adding templates: [ChoreTemplate]) {
         let own = Set(ownChores.map { $0.choreID(in: household) })
-        let chores = templates.map { template in
-            Chore(
-                id: template.choreID(in: household),
-                title: template.title,
-                amountMinor: rate(for: template),
-                active: true,
-                details: template.instructions,
-                dailyLimit: template.dailyLimit,
-                dailyLimitScope: template.dailyLimitScope
-            )
-        }
+        let chores = templates.map { $0.chore(in: household, paying: rate(for: $0)) }
         operation.run {
             if !chores.isEmpty {
                 try await store.addChores(chores, own: own, to: household)
@@ -387,7 +385,7 @@ struct ChoreSetupView: View {
         let isOn = selected.contains(suggestion.id)
         let notes = [
             template.minimumAge > .little ? "Ages \(template.minimumAge.rawValue)+" : nil,
-            template.dailyLimit.map { "Max \($0)/day · \(template.dailyLimitScope.shortLabel)" },
+            template.dailyLimitScope.limitText(template.dailyLimit),
         ].compactMap { $0 }
         // Side by side, very large text would leave the name a letter or two per line.
         let layout = dynamicTypeSize.isAccessibilitySize
@@ -461,7 +459,7 @@ private struct OwnChoreEditor: View {
                             .keyboardType(.decimalPad)
                     }
                     if let problem {
-                        Text(problem).font(.footnote).foregroundStyle(.red)
+                        Text(problem).font(.footnote).foregroundStyle(Tone.bad.color)
                     }
                 }
                 Section {
@@ -544,7 +542,7 @@ private struct ChoreRateEditor: View {
                             .focused($focused)
                     }
                     if let problem {
-                        Text(problem).font(.footnote).foregroundStyle(.red)
+                        Text(problem).font(.footnote).foregroundStyle(Tone.bad.color)
                     }
                 } header: {
                     Text(template.title)

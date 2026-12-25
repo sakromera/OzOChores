@@ -133,6 +133,10 @@ final class ChoreSetupTests: XCTestCase {
         XCTAssertEqual(status("bedroom-make-bed"), .added)
         XCTAssertEqual(status("kitchen-take-out-trash"), .archived(existing[2]))
         XCTAssertEqual(suggestions.filter(\.isPick).map(\.template), before)
+
+        // They also stay in their room, while chores people wrote themselves have none
+        XCTAssertEqual(existing.map { ChoreMarketplaceCatalog.category(id: $0.id, title: $0.title) }, [.petsAndYard, .bedroom, .kitchen])
+        XCTAssertNil(ChoreMarketplaceCatalog.category(id: UUID().uuidString, title: "Walk Rex"))
     }
 
     // MARK: - Rates

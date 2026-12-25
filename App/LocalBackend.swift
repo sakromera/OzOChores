@@ -1120,7 +1120,7 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
             throw AppError.validation("The weekly total changed. Check the latest balance.")
         }
         guard target.isSettledEarly || (target.pendingCount == 0 && target.approvedMinor > 0) else {
-            throw AppError.validation("Resolve all pending submissions and confirm there is a balance to pay.")
+            throw AppError.validation("Review every chore of this week first, and check that there’s something to pay.")
         }
     }
 
@@ -1140,7 +1140,7 @@ final class LocalBackend: HouseholdBackend, @unchecked Sendable {
         if payout.state == "paid" || payout.paidAt != nil {
             throw AppError.validation("This reward week has already been paid.")
         }
-        throw AppError.validation("This reward week is locked while the admin prepares payment.")
+        throw AppError.validation("This week is locked while a parent pays it.")
     }
 
     private func snapshotLocked() throws -> HouseholdSnapshot {
@@ -1185,27 +1185,33 @@ extension LocalBackend {
         let lastWeek = household.week(containing: lastWeekDate)
         let earlierWeek = household.week(containing: twoWeeksAgo)
 
-        func makeSamplePhoto(color: UIColor, accent: UIColor, label: String) -> Data {
-            let renderer = UIGraphicsImageRenderer(size: CGSize(width: 600, height: 450))
-            return renderer.jpegData(withCompressionQuality: 0.85) { ctx in
-                color.setFill()
-                ctx.fill(CGRect(x: 0, y: 0, width: 600, height: 450))
-                accent.withAlphaComponent(0.25).setFill()
-                UIBezierPath(roundedRect: CGRect(x: 40, y: 40, width: 520, height: 370), cornerRadius: 28).fill()
-                let attrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 42, weight: .bold),
-                    .foregroundColor: UIColor.white
-                ]
-                let size = (label as NSString).size(withAttributes: attrs)
-                (label as NSString).draw(
-                    at: CGPoint(x: (600 - size.width) / 2, y: (450 - size.height) / 2),
-                    withAttributes: attrs
-                )
+        /// A kitchen counter with things on it, so pages with photos look the way they do with real ones.
+        func makeSamplePhoto(_ things: [(symbol: String, x: Double, y: Double, size: Double, turn: Double, color: UIColor)]) -> Data {
+            UIGraphicsImageRenderer(size: CGSize(width: 600, height: 800)).jpegData(withCompressionQuality: 0.85) { ctx in
+                UIColor(hue: 0.11, saturation: 0.12, brightness: 0.95, alpha: 1).setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: 600, height: 800))
+                UIColor(hue: 0.08, saturation: 0.36, brightness: 0.74, alpha: 1).setFill()
+                ctx.fill(CGRect(x: 0, y: 440, width: 600, height: 360))
+                for thing in things {
+                    let configuration = UIImage.SymbolConfiguration(pointSize: thing.size)
+                    guard let image = UIImage(systemName: thing.symbol, withConfiguration: configuration)?.withTintColor(thing.color) else { continue }
+                    ctx.cgContext.saveGState()
+                    ctx.cgContext.translateBy(x: thing.x, y: thing.y)
+                    ctx.cgContext.rotate(by: thing.turn)
+                    image.draw(at: CGPoint(x: -image.size.width / 2, y: -image.size.height / 2))
+                    ctx.cgContext.restoreGState()
+                }
             }
         }
 
-        let beforePhoto = makeSamplePhoto(color: .systemIndigo, accent: .white, label: "BEFORE")
-        let afterPhoto = makeSamplePhoto(color: .systemTeal, accent: .white, label: "AFTER ✓")
+        let beforePhoto = makeSamplePhoto([
+            ("frying.pan.fill", 190, 330, 130, -0.2, .darkGray), ("takeoutbag.and.cup.and.straw.fill", 440, 340, 120, 0.15, .systemRed),
+            ("mug.fill", 110, 520, 90, 0.5, .systemBlue), ("fork.knife", 280, 520, 100, 1.2, .gray), ("cup.and.saucer.fill", 460, 530, 100, -0.3, .white),
+        ])
+        let afterPhoto = makeSamplePhoto([
+            ("sink.fill", 300, 400, 200, 0, .systemGray), ("sparkles", 130, 300, 100, 0, .systemYellow), ("sparkles", 480, 540, 80, 0, .white),
+        ])
+        let brokenPhoto = makeSamplePhoto([("headphones", 300, 420, 240, 0.7, .darkGray)])
 
         backend.lock.withLock {
             backend.household = household
@@ -1221,7 +1227,7 @@ extension LocalBackend {
                 "c2": Chore(id: "c2", title: "Make Your Bed", amountMinor: 300, active: true, details: "Straighten duvet, fluff pillows, clear clutter.", dailyLimit: 1, dailyLimitScope: .perMember),
                 "c3": Chore(id: "c3", title: "Tidy Living Room Sofa & Cushions", amountMinor: 500, active: true, details: "Straighten cushions, fold throws, wipe coffee table.", dailyLimit: 1, dailyLimitScope: .household),
                 "c4": Chore(id: "c4", title: "Clean Bathroom Sink & Mirror", amountMinor: 500, active: true, details: "Wipe mirror streak-free, scrub sink, fold hand towel.", dailyLimit: 1, dailyLimitScope: .perMember),
-                "c5": Chore(id: "c5", title: "Organize Entryway & Shoe Rack", amountMinor: 400, active: true, details: "Pair all shoes neatly on rack and clear floor.", dailyLimit: 1, dailyLimitScope: .household),
+                "c5": Chore(id: "c5", title: "Organize Entry Hallway & Shoe Rack", amountMinor: 400, active: true, details: "Pair all shoes neatly on rack and clear floor.", dailyLimit: 1, dailyLimitScope: .household),
                 "c6": Chore(id: "c6", title: "Vacuum Living Room & Rug", amountMinor: 700, active: true, details: "Clear floor items and vacuum rugs and corners.", dailyLimit: 1, dailyLimitScope: .household),
             ]
             let twoHoursAgo = cal.date(byAdding: .hour, value: -2, to: now) ?? now
@@ -1232,7 +1238,7 @@ extension LocalBackend {
                 "s2": Submission(id: "s2", uid: "kid-alex", choreId: "c2", title: "Make Your Bed", amountMinor: 300, status: .approved, completedAt: twoHoursAgo, week: thisWeek, revision: 1, fingerprint: "demo2", reviewedByUid: "admin-mom"),
                 "s3": Submission(id: "s3", uid: "kid-alex", choreId: "c3", title: "Tidy Living Room Sofa & Cushions", amountMinor: 500, status: .approved, completedAt: twoHoursAgo, week: thisWeek, revision: 1, fingerprint: "demo3", reviewedByUid: "admin-dad"),
                 "s4": Submission(id: "s4", uid: "kid-maya", choreId: "c4", title: "Clean Bathroom Sink & Mirror", amountMinor: 500, status: .approved, completedAt: oneHourAgo, week: thisWeek, revision: 1, fingerprint: "demo4", reviewedByUid: "admin-dad"),
-                "s5": Submission(id: "s5", uid: "kid-sam", choreId: "c5", title: "Organize Entryway & Shoe Rack", amountMinor: 400, status: .approved, completedAt: twoHoursAgo, week: thisWeek, revision: 1, fingerprint: "demo5", reviewedByUid: "admin-mom"),
+                "s5": Submission(id: "s5", uid: "kid-sam", choreId: "c5", title: "Organize Entry Hallway & Shoe Rack", amountMinor: 400, status: .approved, completedAt: twoHoursAgo, week: thisWeek, revision: 1, fingerprint: "demo5", reviewedByUid: "admin-mom"),
                 "s6": Submission(id: "s6", uid: "kid-alex", choreId: "c1", title: "Kitchen Dinner Cleanup", amountMinor: 1800, status: .approved, completedAt: lastWeekDate, week: lastWeek, revision: 1, fingerprint: "demo6", reviewedByUid: "admin-dad"),
                 "s7": Submission(id: "s7", uid: "kid-maya", choreId: "c6", title: "Vacuum Living Room & Rug", amountMinor: 1400, status: .approved, completedAt: lastWeekDate, week: lastWeek, revision: 1, fingerprint: "demo7", reviewedByUid: "admin-dad"),
                 "s8": Submission(id: "s8", uid: "kid-alex", choreId: "c6", title: "Vacuum Living Room & Rug", amountMinor: 2200, status: .approved, completedAt: twoWeeksAgo, week: earlierWeek, revision: 1, fingerprint: "demo8", reviewedByUid: "admin-dad"),
@@ -1249,7 +1255,7 @@ extension LocalBackend {
                     occurredAt: twoHoursAgo, createdAt: oneHourAgo, fingerprint: "demo-i1"
                 )
             ]
-            backend.incidentEvidence["i1"] = IncidentEvidence(photo: beforePhoto, voice: nil)
+            backend.incidentEvidence["i1"] = IncidentEvidence(photo: brokenPhoto, voice: nil)
             backend.payouts = [
                 "\(earlierWeek)_kid-alex": RewardPayout(id: "\(earlierWeek)_kid-alex", uid: "kid-alex", week: earlierWeek, state: "paid", payoutId: "pay-1", lockedMinor: 2200, paidAt: lastWeekDate, paidMinor: 2200, paidByUid: "admin-dad", paymentMethod: .appleCash)
             ]

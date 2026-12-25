@@ -67,7 +67,7 @@ final class ProximityHostSession: NSObject, ObservableObject {
     @Published private(set) var isActive = false
     @Published private(set) var nearbyPeers: [NearbyPeer] = []
     @Published private(set) var invitedCount = 0
-    @Published private(set) var statusMessage = "Keep the family member’s iPhone close by."
+    @Published private(set) var statusMessage = "Keep the other iPhone close by."
     @Published private(set) var errorMessage: String?
 
     private var householdName = ""
@@ -334,7 +334,7 @@ final class ProximityJoinSession: NSObject, ObservableObject {
         case .invite(let householdName, let shareURLString):
             guard let rawURL = URL(string: shareURLString),
                   let validURL = try? DomainValidation.validateShareURL(rawURL) else {
-                errorMessage = "Received an invalid invitation link. Ask the admin to try again."
+                errorMessage = "That invite didn’t work. Ask the parent to try again."
                 return
             }
             UINotificationFeedbackGenerator().notificationOccurred(.success)
@@ -351,7 +351,7 @@ extension ProximityJoinSession: MCNearbyServiceBrowserDelegate {
         withDiscoveryInfo info: [String: String]?
     ) {
         guard info?["role"] == "admin" else { return }
-        let name = info?["household"] ?? "family household"
+        let name = info?["household"] ?? "your family"
         Task { @MainActor [weak self] in
             guard let self, self.browser === browser, let mcSession = self.mcSession, self.adminPeer == nil else { return }
             self.discoveredHouseholds[peerID] = name
@@ -378,7 +378,7 @@ extension ProximityJoinSession: MCNearbyServiceBrowserDelegate {
     nonisolated func browser(_ browser: MCNearbyServiceBrowser, didNotStartBrowsingForPeers error: Error) {
         Task { @MainActor [weak self] in
             guard let self, self.browser === browser else { return }
-            self.errorMessage = "Could not search for nearby iPhones. Allow Local Network access in Settings, or tap the admin’s AirDrop / QR invite instead."
+            self.errorMessage = "Could not search for nearby iPhones. Allow Local Network access in Settings, or use the parent’s QR code or link instead."
         }
     }
 }
@@ -461,6 +461,10 @@ final class InviteFlow {
     fileprivate func openManageSharingIfPending(_ store: ChoresStore) {
         guard pendingManageSharing else { return }
         pendingManageSharing = false
+        manageSharing(store)
+    }
+
+    func manageSharing(_ store: ChoresStore) {
         let current = token
         operation.run {
             let (share, container) = try await store.fetchOrCreateShare()
@@ -503,6 +507,14 @@ private struct InviteSheets: ViewModifier {
                         flow.shareSaveError = "Could not save iCloud invitation: \(error.localizedDescription)"
                     }
                 )
+            }
+            .alert(
+                "Couldn’t open the invite",
+                isPresented: Binding(get: { flow.operation.error != nil }, set: { if !$0 { flow.operation.error = nil } })
+            ) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(flow.operation.error ?? "")
             }
     }
 }
@@ -553,7 +565,7 @@ struct AdminInviteSheet: View {
                     .padding(.vertical, 8)
 
                     if let error = host.errorMessage {
-                        Text(error).font(.footnote).foregroundStyle(.red)
+                        Text(error).font(.footnote).foregroundStyle(Tone.bad.color)
                     }
 
                     ForEach(host.nearbyPeers) { peer in
@@ -563,7 +575,7 @@ struct AdminInviteSheet: View {
                                 if peer.invited {
                                     Text("Invite sent")
                                         .font(.caption)
-                                        .foregroundStyle(.green)
+                                        .foregroundStyle(Tone.good.color)
                                 } else {
                                     Text("Nearby iPhone detected")
                                         .font(.caption)
@@ -572,12 +584,12 @@ struct AdminInviteSheet: View {
                             }
                             Spacer()
                             if peer.invited {
-                                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                                Image(systemName: "checkmark.circle.fill").foregroundStyle(Tone.good.color)
                             } else {
                                 Button("Let in") {
                                     host.sendInvite(to: peer.peerID)
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .filledButton()
                                 .controlSize(.small)
                             }
                         }
@@ -589,7 +601,7 @@ struct AdminInviteSheet: View {
                             systemImage: "checkmark.seal.fill"
                         )
                         .font(.footnote)
-                        .foregroundStyle(.green)
+                        .foregroundStyle(Tone.good.color)
                     }
                 } header: {
                     Text("Nearby")
@@ -621,7 +633,7 @@ struct AdminInviteSheet: View {
                                 .frame(width: 164, height: 164)
                                 .padding(10)
                                 .background(.white, in: RoundedRectangle(cornerRadius: 16))
-                                .accessibilityLabel("Household invitation QR code")
+                                .accessibilityLabel("Family invite QR code")
                             Text("On the other iPhone, tap Join my family → Scan their QR code, or use the Camera app.")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
@@ -630,24 +642,24 @@ struct AdminInviteSheet: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
                     } header: {
-                        Text("Scan QR Code")
+                        Text("QR code")
                     }
                 }
 
                 Section {
-                    Button("Manage members & iCloud sharing", systemImage: "person.2.badge.gearshape") {
+                    Button("Manage iCloud sharing", systemImage: "person.2.badge.gearshape") {
                         host.stop()
                         dismiss()
                         onManageSharing()
                     }
                 } header: {
-                    Text("Access & Members")
+                    Text("Who can join")
                 } footer: {
-                    Text("Anyone with this invite link can join your household. Use Manage members & iCloud sharing anytime to view who joined or remove access.")
+                    Text("Anyone with this link or code can join your family. See who joined, or take away access, in Manage iCloud sharing.")
                 }
             }
             .themedListBackground(themeManager.theme)
-            .navigationTitle("Invite family member")
+            .navigationTitle("Invite someone")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -711,23 +723,23 @@ struct MemberProximityJoinSheet: View {
                             dismiss()
                             onInviteReceived(url)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .filledButton()
                         .controlSize(.large)
 
-                        Button("Wrong household? Search again") {
+                        Button("Wrong family? Search again") {
                             joiner.start()
                         }
                         .font(.footnote)
                     } else if joiner.discoveredAdmins.count > 1, case .searching = joiner.phase {
                         VStack(spacing: 10) {
-                            Text("Multiple nearby households found. Choose yours:")
+                            Text("There’s more than one family nearby. Choose yours:")
                                 .font(.footnote.weight(.medium))
                                 .foregroundStyle(.secondary)
                             ForEach(joiner.discoveredAdmins) { admin in
                                 Button("Connect to \(admin.householdName)") {
                                     joiner.connect(to: admin)
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .filledButton()
                             }
                         }
                     }
@@ -735,7 +747,7 @@ struct MemberProximityJoinSheet: View {
                     if let error = joiner.errorMessage {
                         Text(error)
                             .font(.footnote)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(Tone.bad.color)
                             .multilineTextAlignment(.center)
                     }
 
@@ -745,7 +757,7 @@ struct MemberProximityJoinSheet: View {
                             .multilineTextAlignment(.center)
                     }
 
-                    Text("The parent needs OzOChores open on the Invite Member screen. Keep the iPhones close, but don’t touch them together.")
+                    Text("The parent needs OzOChores open on the Invite someone page. Keep the iPhones close, but don’t touch them together.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -792,7 +804,7 @@ struct MemberProximityJoinSheet: View {
 
     private var iconColor: AnyShapeStyle {
         switch joiner.phase {
-        case .received: AnyShapeStyle(.green)
+        case .received: AnyShapeStyle(Tone.good.color)
         default: AnyShapeStyle(.tint)
         }
     }

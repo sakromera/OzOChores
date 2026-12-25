@@ -2,6 +2,7 @@ import BackgroundTasks
 import CloudKit
 import Combine
 import Foundation
+import SwiftUI
 import UIKit
 
 extension Notification.Name {
@@ -68,12 +69,6 @@ final class ChoresStore: ObservableObject {
     @Published private(set) var syncError: String?
     @Published private(set) var pendingInvite: PendingInvite?
     @Published var inviteErrorBanner: String?
-
-    @Published var adminShortTaskThresholdMinutes: Int = ShortTaskThresholdSettings.adminDefaultMinutes {
-        didSet {
-            ShortTaskThresholdSettings.adminDefaultMinutes = adminShortTaskThresholdMinutes
-        }
-    }
 
     /// The screen sending each chore right now. Sending carries on after its screen is closed, so another screen
     /// for the same chore has to wait instead of changing or sending the draft at the same time.
@@ -156,7 +151,7 @@ final class ChoresStore: ObservableObject {
                 if let verifiedUID,
                    let cached = HouseholdCacheStore.shared.load(uid: verifiedUID) {
                     self.applySnapshot(cached.snapshot, version: version, syncedAt: cached.syncedAt, offline: true, notifyChanges: false)
-                    self.syncError = "Offline — showing last synced household data."
+                    self.syncError = "You’re offline. Showing what was last synced."
                 } else {
                     self.session = .failed(error.localizedDescription)
                 }
@@ -215,7 +210,7 @@ final class ChoresStore: ObservableObject {
                 applyDiscovery(result, version: version)
             } catch {
                 guard sessionGeneration == token else { return }
-                syncError = "Offline — showing last synced household data."
+                syncError = "You’re offline. Showing what was last synced."
             }
             return
         }
@@ -678,8 +673,73 @@ final class ChoresStore: ObservableObject {
         ).first { $0.week == week }?.balanceMinor ?? 0
     }
 
-    var pendingReviewCount: Int {
-        submissions.filter { $0.status == .pending }.count + incidents.filter { $0.status == .pending }.count
+    /// Something a parent has to decide.
+    enum Waiting: Identifiable {
+        case chore(Submission)
+        case report(Incident)
+
+        var id: String {
+            switch self {
+            case .chore(let submission): submission.id
+            case .report(let incident): incident.id
+            }
+        }
+
+        var date: Date {
+            switch self {
+            case .chore(let submission): submission.submittedAt ?? submission.completedAt
+            case .report(let incident): incident.createdAt
+            }
+        }
+    }
+
+    /// Everything waiting for a parent, newest first.
+    var waiting: [Waiting] {
+        (submissions.filter { $0.status == .pending }.map(Waiting.chore)
+            + incidents.filter { $0.status == .pending }.map(Waiting.report))
+            .sorted { $0.date > $1.date }
+    }
+
+    var pendingReviewCount: Int { waiting.count }
+
+    /// Whether the person using this phone is a parent right now, which another parent can change at any time.
+    var isParent: Bool { isOwner || uid.flatMap(memberRecord)?.isAdmin == true }
+
+    func weeks(of uid: String) -> [RewardWeek] { weeks.filter { $0.uid == uid } }
+
+    /// Without the parent's own from when they were a child here, because someone else has to pay those.
+    var weeksToPay: [RewardWeek] { weeks.filter { $0.uid != uid } }
+
+    /// Whoever has rewards to show: the children, then people who have a history but left or became a parent.
+    var rewardMembers: [Member] {
+        let children = members.filter { !$0.isAdmin }
+        let history = Set(weeks.map(\.uid)).subtracting(children.map(\.id)).subtracting([uid ?? ""])
+        return children + history.map { memberRecord(for: $0) ?? Member(id: $0, displayName: name(for: $0), role: "member", active: false) }
+            .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
+    }
+
+    /// Parents share one color. Counting everyone who ever joined keeps the others from changing when someone leaves
+    /// or changes role.
+    func avatarColor(for uid: String) -> Color {
+        let colors: [UInt32] = [0x2B7A3D, 0x08758A, 0x7A4FD0, 0xC2378A, 0xB8560E, 0x1D6FB8]
+        guard memberRecord(for: uid)?.isAdmin == false, let index = allMembersByID.keys.sorted().firstIndex(of: uid) else {
+            return Color(hex: 0x5B6B75)
+        }
+        return Color(hex: colors[index % colors.count])
+    }
+
+    /// The child's chores that were sent back in the last week and not sent again since, unless that week is already paid.
+    func sentBackChores(now: Date) -> [Submission] {
+        let paidWeeks = Set(weeks.filter { $0.payoutId != nil }.map(\.week))
+        return submissions.filter { submission in
+            let sentBackAt = submission.reviewHistory.last?.reviewedAt ?? submission.completedAt
+            return submission.status == .rejected && !paidWeeks.contains(submission.week)
+                && now.timeIntervalSince(sentBackAt) < 7 * 86_400
+                && chores.contains { $0.id == submission.choreId }
+                && !submissions.contains {
+                    $0.id != submission.id && $0.choreId == submission.choreId && ($0.submittedAt ?? $0.completedAt) > sentBackAt
+                }
+        }
     }
 
     /// Active members who earn rewards. Unlike `members`, it includes the others when a member is signed in.
@@ -858,20 +918,25 @@ final class ChoresStore: ObservableObject {
     }
 
     func name(for id: String) -> String {
-        allMembersByID[id]?.displayName ?? members.first { $0.id == id }?.displayName ?? "Former member"
+        allMembersByID[id]?.displayName ?? members.first { $0.id == id }?.displayName ?? "Someone who left"
     }
 
     func memberRecord(for id: String) -> Member? {
         allMembersByID[id] ?? members.first { $0.id == id }
     }
 
-    /// Resolves the effective short-task warning threshold (in minutes) for a chore: per-chore override, or admin default (5 min).
+    /// The family's rule, or what this phone used before it became one.
+    var quickFinishMinutes: Int {
+        lastKnownSnapshot?.household.rules.quickFinishMinutes ?? ShortTaskThresholdSettings.adminDefaultMinutes
+    }
+
+    /// Resolves the effective short-task warning threshold (in minutes) for a chore: its own, or the family's.
     func shortTaskThresholdMinutes(for choreId: String) -> Int {
         if let chore = chores.first(where: { $0.id == choreId }) ?? archivedChores.first(where: { $0.id == choreId }),
            let custom = chore.shortTaskThresholdMinutes {
             return custom
         }
-        return adminShortTaskThresholdMinutes
+        return quickFinishMinutes
     }
 
     /// Admin-only short-task badge text (e.g. "Quick · 2 min") when duration is strictly below threshold; nil otherwise.
@@ -882,6 +947,15 @@ final class ChoresStore: ObservableObject {
             return nil
         }
         return "Quick · \(durationText)"
+    }
+
+    /// The same child sent the same chore more than once for one day.
+    func isPossibleDuplicate(_ submission: Submission, household: Household) -> Bool {
+        let day = household.dayKey(for: submission.completedAt)
+        return submissions.contains {
+            $0.id != submission.id && $0.uid == submission.uid && $0.choreId == submission.choreId
+                && $0.status != .rejected && household.dayKey(for: $0.completedAt) == day
+        }
     }
 
     private func applyDiscovery(_ result: DiscoveryResult, version: UInt64) {

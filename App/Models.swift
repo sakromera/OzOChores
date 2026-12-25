@@ -91,6 +91,17 @@ struct Household: Equatable, Codable, Sendable {
         return formatter.string(from: date)
     }
 
+    /// "Yesterday, Wed, Tue". Only for the last week, because it leaves out the date.
+    func dayNames(_ days: [Date], relativeTo now: Date = Date()) -> String {
+        days.map { day in
+            let label = dayLabel(for: day, relativeTo: now)
+            return ["Today", "Yesterday"].contains(label)
+                ? label
+                : day.formatted(Date.FormatStyle(timeZone: zone ?? .gmt).weekday(.abbreviated))
+        }
+        .joined(separator: ", ")
+    }
+
     /// Recent calendar days (newest first, up to `maxDays`) that can still be submitted: on or after household creation,
     /// within the family's late-submission limit, and in unlocked weeks.
     func recentOpenDays(endingAt now: Date, maxDays: Int = 7, lockedWeeks: Set<String> = []) -> [Date] {
@@ -144,6 +155,8 @@ struct Household: Equatable, Codable, Sendable {
                 updated.largeRewardMultiplier = multiplier
             case .weekStartDay(let weekday) where (1...7).contains(weekday):
                 updated.scheduleWeekStart(weekday, today: dayKey(for: now))
+            case .quickFinishMinutes(let minutes) where (0...60).contains(minutes):
+                updated.quickFinishMinutes = minutes
             default:
                 throw AppError.validation("That house rule value isn’t supported.")
             }
@@ -224,7 +237,7 @@ struct Household: Equatable, Codable, Sendable {
             throw AppError.validation("Enter a reward amount (0 or greater).")
         }
         if trimmed.hasPrefix("-") {
-            throw AppError.validation("Reward override cannot be negative. Use a deduction or ad-hoc adjustment instead.")
+            throw AppError.validation("A reward can’t be negative. Use Bonus or deduction instead.")
         }
         let pieces = trimmed.components(separatedBy: locale.decimalSeparator ?? ".")
         let fraction = pieces.count == 2 ? pieces[1] : ""
@@ -302,6 +315,9 @@ struct HouseholdRules: Equatable, Codable, Sendable {
     var requireRejectionComment = false
     /// Granting more than this many times the usual reward asks the admin to confirm; 0 turns it off.
     var largeRewardMultiplier = 3
+    /// Chores finished faster than this are pointed out to parents; 0 turns it off. Nil until a parent sets it, because
+    /// it used to be saved on each phone.
+    var quickFinishMinutes: Int?
     /// Every change of the day weeks start on, oldest first. Weeks start on Sunday before the first change.
     var weekStarts: [WeekStart] = []
 
@@ -315,6 +331,7 @@ struct HouseholdRules: Equatable, Codable, Sendable {
         lateSubmissionDays = try c.decodeIfPresent(Int.self, forKey: .lateSubmissionDays)
         requireRejectionComment = try c.decodeIfPresent(Bool.self, forKey: .requireRejectionComment) ?? defaults.requireRejectionComment
         largeRewardMultiplier = try c.decodeIfPresent(Int.self, forKey: .largeRewardMultiplier) ?? defaults.largeRewardMultiplier
+        quickFinishMinutes = try c.decodeIfPresent(Int.self, forKey: .quickFinishMinutes)
         weekStarts = try c.decodeIfPresent([WeekStart].self, forKey: .weekStarts) ?? defaults.weekStarts
     }
 
@@ -329,8 +346,8 @@ struct HouseholdRules: Equatable, Codable, Sendable {
 
     var lateSubmissionLimitText: String? {
         guard let days = lateSubmissionDays else { return nil }
-        if days == 0 { return "Chores must be submitted on the day they’re done." }
-        return "Chores must be submitted within \(days) day\(days == 1 ? "" : "s") of being done."
+        if days == 0 { return "Chores must be sent on the day they’re done." }
+        return "Chores must be sent within \(days) day\(days == 1 ? "" : "s") of being done."
     }
 
     func isLongPhotoGap(before: Date, after: Date) -> Bool {
@@ -413,6 +430,7 @@ enum HouseholdRuleChange: Equatable, Sendable {
     case requireRejectionComment(Bool)
     case largeRewardMultiplier(Int)
     case weekStartDay(Int)
+    case quickFinishMinutes(Int)
 }
 
 /// Day arithmetic on "YYYY-MM-DD" keys. It runs in GMT so daylight saving can never shift a day.
@@ -495,17 +513,29 @@ enum DailyLimitScope: String, Equatable, Codable, CaseIterable, Sendable {
     case perMember
     case household
 
-    var shortLabel: String {
+    var title: String {
         switch self {
-        case .perMember: "Each"
-        case .household: "Family"
+        case .perMember: "Each child"
+        case .household: "Whole family"
         }
     }
 
-    var title: String {
+    /// What a daily limit means, for parents. Nil when there's no limit.
+    func limitText(_ limit: Int?) -> String? {
+        guard let limit else { return nil }
+        let often = limit == 1 ? "Once a day" : limit == 2 ? "Twice a day" : "\(limit) times a day"
         switch self {
-        case .perMember: "Each member"
-        case .household: "Whole family"
+        case .perMember: return "\(often), each child"
+        case .household: return limit == 1 ? "\(often), one person" : "\(often), all together"
+        }
+    }
+
+    /// The same for the child who's choosing what to do.
+    func limitTextForKids(_ limit: Int?) -> String? {
+        guard let limit else { return nil }
+        switch self {
+        case .perMember: return limit == 1 ? "Once a day for each of you" : "Up to \(limit) times a day"
+        case .household: return limit == 1 ? "First one to do it earns it" : "Up to \(limit) times a day, all of you together"
         }
     }
 }
@@ -563,7 +593,15 @@ enum PhotoSide: String, Equatable, Codable, Sendable {
 
 enum SubmissionStatus: String, Equatable, Codable, Sendable {
     case pending, approved, rejected
-    var title: String { rawValue.capitalized }
+
+    /// Parents and children wait for each other, so a pending chore reads differently for each.
+    func title(forParent: Bool) -> String {
+        switch self {
+        case .pending: forParent ? "To review" : "Waiting for a parent"
+        case .approved: "Approved"
+        case .rejected: "Sent back"
+        }
+    }
 }
 
 struct ReviewRecord: Identifiable, Equatable, Codable, Sendable {
@@ -889,7 +927,7 @@ struct AdHocReward: Identifiable, Equatable, Codable, Sendable {
         let amount = household.signedMoney(amountMinor)
         return !isTransfer
             ? "Reversing “\(reason)” (\(amount)) records a reversal in \(memberName)’s history so both entries stay visible."
-            : "This undoes the whole transfer for both members (\(amount) for \(memberName)). Both entries stay visible in their history."
+            : "This undoes the whole transfer for both of them (\(amount) for \(memberName)). Both entries stay visible in their history."
     }
 }
 
@@ -1326,7 +1364,7 @@ enum DomainValidation {
                 throw AppError.validation("Photo timestamps cannot be in the future.")
             }
             guard date >= household.earliestCompletionDate else {
-                throw AppError.validation("Photos must be taken on or after the day the household was created.")
+                throw AppError.validation("Photos must be taken on or after the day your family was set up.")
             }
         }
         let earliestBefore = before.min()!
@@ -1345,7 +1383,7 @@ enum DomainValidation {
     /// minutes ago: the money could already be sent, so refusing to record it would lose track of a real payment.
     static func validateEarlyPayment(_ payment: EarlyPayment, target: RewardWeek?, household: Household) throws {
         guard target?.payoutId == nil else {
-            throw AppError.validation("This week is already locked or paid. Check it under Previous weeks in Rewards.")
+            throw AppError.validation("This week is already locked or paid. Check it in Pay.")
         }
         let alreadyPaid = target?.earlyPaidMinor ?? 0
         guard payment.alreadyPaidMinor == alreadyPaid else {
@@ -1413,7 +1451,7 @@ enum DomainValidation {
         guard let scheme = url.scheme?.lowercased(), scheme == "https",
               let host = url.host?.lowercased(), host == "www.icloud.com" || host == "icloud.com",
               url.path.hasPrefix("/share/") else {
-            throw AppError.validation("This is not a valid iCloud household invitation link.")
+            throw AppError.validation("This is not a valid OzOChores invitation link.")
         }
         return url
     }
@@ -1504,9 +1542,9 @@ enum AppError: LocalizedError {
         switch self {
         case .message(let message), .validation(let message): message
         case .payoutConflict: "Payout details were updated on another device. Reload the latest details or overwrite them."
-        case .alreadySubmitted: "This chore was already sent with other photos. To send these instead, withdraw that one first."
-        case .accountChanged: "Your iCloud account changed. Reloading household…"
-        case .accessRevoked: "You no longer have access to this household."
+        case .alreadySubmitted: "This chore was already sent with other photos. To send these instead, take that one back first."
+        case .accountChanged: "Your iCloud account changed. Reloading your family…"
+        case .accessRevoked: "You no longer have access to this family."
         }
     }
 }

@@ -19,9 +19,10 @@ final class FamilyFlowTests: XCTestCase {
         enter("Test Family", in: family, app: app)
         app.buttons["Create family"].tap()
 
-        let add = app.buttons["Add Chore"]
+        let add = app.buttons["Add"]
         XCTAssertTrue(add.waitForExistence(timeout: 15))
         add.tap()
+        app.buttons["Add a chore"].tap()
         let chore = app.textFields["Chore name"]
         XCTAssertTrue(chore.waitForExistence(timeout: 10))
         enter("Wash dishes", in: chore, app: app)
@@ -34,9 +35,10 @@ final class FamilyFlowTests: XCTestCase {
         choresTab.tap()
         XCTAssertTrue(app.staticTexts["Wash dishes"].waitForExistence(timeout: 15))
 
-        app.tabBars.buttons["Rewards"].tap()
-        XCTAssertTrue(app.staticTexts["No family members yet"].waitForExistence(timeout: 10))
+        app.tabBars.buttons["Pay"].tap()
+        XCTAssertTrue(app.staticTexts["Nobody to pay yet"].waitForExistence(timeout: 10))
 
+        app.tabBars.buttons["Home"].tap()
         app.buttons["Settings"].tap()
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10))
         app.buttons["Done"].tap()
@@ -99,7 +101,7 @@ final class FamilyFlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'already in your chores'")).firstMatch.waitForExistence(timeout: 5))
         enter(" at night", in: ownName, app: app)
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Once a day for'")).firstMatch.tap()
-        app.buttons["Each member"].tap()
+        app.buttons["Each child"].tap()
         app.buttons["Save"].tap()
         XCTAssertTrue(ownName.waitForNonExistence(timeout: 10))
         app.buttons["Add 10 chores"].tap()
@@ -107,38 +109,55 @@ final class FamilyFlowTests: XCTestCase {
         XCTAssertTrue(begin.waitForNonExistence(timeout: 10))
         app.tabBars.buttons["Chores"].tap()
         let walk = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Walk the Dog' AND label CONTAINS '3.75'")).firstMatch
-        XCTAssertTrue(app.staticTexts["Active chores (10)"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Kitchen"].waitForExistence(timeout: 10))
         for _ in 0..<4 where !walk.exists { app.swipeUp() }
         XCTAssertTrue(walk.exists)
         let own = app.buttons.matching(NSPredicate(
-            format: "label CONTAINS 'Walk the dog at night' AND label CONTAINS '4.25' AND label CONTAINS 'Each'"
+            format: "label CONTAINS 'Walk the dog at night' AND label CONTAINS '4.25' AND label CONTAINS 'each child'"
         )).firstMatch
         for _ in 0..<3 where !own.exists { app.swipeUp() }
         XCTAssertTrue(own.exists)
 
-        // The Marketplace uses the budget from the setup, and canceling another one doesn't change it.
-        let marketplace = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Chore Marketplace'")).firstMatch
-        for _ in 0..<4 where !(marketplace.exists && marketplace.isHittable) { app.swipeDown() }
-        marketplace.tap()
-        let update = app.buttons["Update your home and budget"]
-        XCTAssertTrue(update.waitForExistence(timeout: 10))
-        XCTAssertTrue(app.staticTexts["For your home"].exists)
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS '$2.50'")).firstMatch.exists)
-        update.tap()
+        // Chore ideas use the budget from the setup, and canceling another one doesn't change it.
+        let addChores = app.buttons["Add chores"]
+        let ideas = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Pick from'")).firstMatch
+        let suggestedReward = app.buttons.matching(NSPredicate(format: "label CONTAINS '$2.50'")).firstMatch
+        addChores.tap()
+        ideas.tap()
+        XCTAssertTrue(app.staticTexts["For your home"].waitForExistence(timeout: 10))
+        XCTAssertTrue(suggestedReward.exists)
+        app.navigationBars["Chore ideas"].buttons["Done"].tap()
+        XCTAssertTrue(app.navigationBars["Chore ideas"].waitForNonExistence(timeout: 10))
+
+        addChores.tap()
+        app.buttons["Update home & budget"].tap()
         XCTAssertTrue(ages.waitForExistence(timeout: 10))
         app.buttons["Next"].tap()
         XCTAssertTrue(app.buttons["Dishwasher"].waitForExistence(timeout: 10))
         app.buttons["Next"].tap()
         XCTAssertTrue(budget.waitForExistence(timeout: 10))
         enter("0", in: budget, app: app)
-        // The Marketplace behind this has its own Done button.
-        app.buttons.matching(identifier: "Done").allElementsBoundByIndex.first(where: \.isHittable)?.tap()
+        app.buttons["Done"].tap()
         app.buttons["See my chores"].tap()
         XCTAssertTrue(app.navigationBars["Your chores"].waitForExistence(timeout: 10))
         app.navigationBars["Your chores"].buttons["Cancel"].tap()
         XCTAssertTrue(app.navigationBars["Your chores"].waitForNonExistence(timeout: 10))
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS '$2.50'")).firstMatch.exists)
+
+        // One tap adds an idea, which then counts as added.
+        addChores.tap()
+        ideas.tap()
+        XCTAssertTrue(suggestedReward.waitForExistence(timeout: 10))
         XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label CONTAINS '$25.00'")).firstMatch.exists)
+        // "Add chores" is the button on the page behind.
+        let addIdea = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Add ' AND label != 'Add chores'")).firstMatch
+        let title = addIdea.label.replacingOccurrences(of: "Add ", with: "")
+        addIdea.tap()
+        XCTAssertTrue(app.buttons["Add \(title)"].waitForNonExistence(timeout: 10))
+        app.navigationBars["Chore ideas"].buttons["Done"].tap()
+        let added = app.staticTexts[title]
+        for _ in 0..<4 where !added.exists { app.swipeDown() }
+        for _ in 0..<6 where !added.exists { app.swipeUp() }
+        XCTAssertTrue(added.exists)
     }
 
     @MainActor

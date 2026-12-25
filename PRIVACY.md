@@ -26,9 +26,9 @@ OzOChores saves your selected color theme and appearance mode locally on your de
 If you use the optional chore setup, your answers (your children’s age groups, what’s in your home, and a weekly budget) are saved only on your device. They aren’t sent to iCloud, shared with your household, or included in device backups, and they are deleted when you leave or delete the household. The chores you choose to add are stored in your household’s iCloud like any other chore.
 
 ## 5. Deleting Your Data
-- **Household Owners** can permanently delete the entire household—including all chores, photos, submissions, and reward history in iCloud—from **Settings → Household Access → Delete household**.
-- **Members & Co-Admins** can leave a household anytime from **Settings → Household Access → Leave household**.
-- **Admins** can purge proof photos from paid weeks anytime inside **Rewards** while keeping reward totals intact.
+- **The parent who started the family** can permanently delete the entire household—including all chores, photos, submissions, and reward history in iCloud—from **Settings → Delete family**.
+- **Everyone else** can leave a household anytime from **Settings → Leave family**.
+- **Parents** can purge proof photos from a paid week anytime with **Clear saved photos** on that week’s page, while keeping reward totals intact.
 
 ## 6. Children’s Privacy
 OzOChores is intended to be set up and managed by parents or household admins using Apple iCloud family sharing. No data is transmitted to the developer or any third party.
