@@ -38,7 +38,7 @@ open OzOChores.xcodeproj
 ```
 
 - Run the **OzOChores** scheme on a physical iPhone (signed with team `9Q6Y4549ZF` and CloudKit container `iCloud.com.sakromera.ozochores`).
-- Run the **OzOChores** test action to execute unit tests (`HouseholdTests`).
+- Run the **OzOChores** test action to execute unit tests (`HouseholdTests`), or `scripts/test-fast.sh`, which takes about half a minute and skips them if nothing changed.
 - Run the **OzOChoresLocal** scheme on the iOS Simulator (launches with `--local` in-memory storage, no iCloud login required) or run its test action to execute `FamilyFlowTests`.
 
 ## Reward and privacy rules
