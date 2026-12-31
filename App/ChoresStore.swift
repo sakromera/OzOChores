@@ -100,7 +100,8 @@ final class ChoresStore: ObservableObject {
                 }
             }
         }
-        Task { await reloadSession() }
+        // Not if someone already asked for it: this load would replace that one, and it would return with nothing loaded
+        Task { if sessionTask == nil { await reloadSession() } }
     }
 
     deinit {

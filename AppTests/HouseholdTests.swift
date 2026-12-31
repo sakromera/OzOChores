@@ -1144,6 +1144,19 @@ final class HouseholdTests: XCTestCase {
         XCTAssertEqual(ids, [])
     }
 
+    /// A new store also starts loading by itself, which must not replace this reload.
+    @MainActor
+    func testReloadReturnsOnceTheDataIsLoaded() async throws {
+        let (backend, _) = try await makePaidFamily(startingAt: Date("2026-07-06T12:00:00Z", strategy: .iso8601))
+        var notLoaded = 0
+        for _ in 0..<300 {
+            let store = ChoresStore(backend: backend)
+            await store.reloadSession()
+            if store.chores.isEmpty { notLoaded += 1 }
+        }
+        XCTAssertEqual(notLoaded, 0, "of 300 reloads returned without data")
+    }
+
     func testOpenDaysAreNamedInTheFamilysTimeZone() throws {
         let household = Household(name: "Omera", currency: "USD", digits: 2, timeZone: "Pacific/Auckland", createdAt: .distantPast)
         // Thursday, Dec 24 in Auckland, but still Wednesday in UTC
