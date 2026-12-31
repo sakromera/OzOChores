@@ -30,7 +30,7 @@ Before distributing to the whole family, verify on two physical iPhones signed i
 
 ## Local development & testing
 
-Requirements: Xcode with an iOS simulator and XcodeGen.
+Requirements: Xcode, and XcodeGen to create the project. Only the **OzOChoresLocal** scheme needs a simulator.
 
 ```sh
 xcodegen generate
@@ -38,7 +38,7 @@ open OzOChores.xcodeproj
 ```
 
 - Run the **OzOChores** scheme on a physical iPhone (signed with team `9Q6Y4549ZF` and CloudKit container `iCloud.com.sakromera.ozochores`).
-- Run the **OzOChores** test action to execute unit tests (`HouseholdTests`), or `scripts/test-fast.sh`, which takes about half a minute and skips them if nothing changed.
+- Run the **OzOChores** test action to execute unit tests (`HouseholdTests`), or run `scripts/test-fast.sh`. It runs them directly on the Mac, without a simulator, and skips them if nothing changed.
 - Run the **OzOChoresLocal** scheme on the iOS Simulator (launches with `--local` in-memory storage, no iCloud login required) or run its test action to execute `FamilyFlowTests`.
 
 ## Reward and privacy rules

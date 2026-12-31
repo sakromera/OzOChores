@@ -201,7 +201,9 @@ actor CloudKitBackend: HouseholdBackend {
     ]
 
     nonisolated let supportsSharing = true
-    private let container: CKContainer
+    private let containerIdentifier: String
+    /// Made when it's first needed, because a Mac refuses it to unit tests, which don't have the iCloud entitlement.
+    private lazy var container = CKContainer(identifier: containerIdentifier)
     private var activeDatabase: CKDatabase?
     private var activeZoneID: CKRecordZone.ID?
     private var activeIsOwner = false
@@ -215,7 +217,7 @@ actor CloudKitBackend: HouseholdBackend {
     private var registeredSubscriptionScopes: Set<Int> = []
 
     init(containerIdentifier: String = CloudKitBackend.containerID) {
-        self.container = CKContainer(identifier: containerIdentifier)
+        self.containerIdentifier = containerIdentifier
     }
 
     func currentAccountUID() async -> String? {
